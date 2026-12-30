@@ -1,0 +1,179 @@
+{
+  "uid": "reservations-security",
+  "title": "Reservations — security and logs",
+  "description": "The edge events that used to leave no trace (the 401, the quota rejection) and the search by correlationId, which is the pivot of every investigation: from the header the passenger has to all the lines of their request, and from there to the trace.",
+  "tags": ["reservations", "security", "logs"],
+  "timezone": "browser",
+  "editable": true,
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "correlationId",
+        "label": "Correlation id",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" },
+        "description": "The value of the X-Correlation-Id header. Empty shows everything."
+      },
+      {
+        "name": "level",
+        "label": "Level",
+        "type": "custom",
+        "query": "ERROR,WARN,INFO,DEBUG,TRACE",
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": ["ERROR", "WARN"], "value": ["ERROR", "WARN"] }
+      }
+    ]
+  },
+  "panels": [
+    { "type": "row", "title": "The edge", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "collapsed": false },
+
+    {
+      "type": "timeseries",
+      "title": "Rejected credentials",
+      "description": "Two reasons, not one: 'no_token' is a misconfigured client or a scan; 'invalid_token' is someone who has something and is trying it. Only the second one justifies alert 6. The token NEVER enters the log or the label.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rate(reservations_security_auth_failures_total[5m])) * 60",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 20, "showPoints": "never" } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "invalid_token" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["mean", "max"] } }
+    },
+
+    {
+      "type": "timeseries",
+      "title": "Quota exceeded",
+      "description": "No identity and no raw URI: during abuse, the abuse itself would choose what gets written. The decision to raise or lower the quota is made with this panel; the pivot to the specific client is by correlationId in the search below.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (method, route) (rate(reservations_security_rate_limited_total[5m])) * 60",
+          "legendFormat": "{{method}} {{route}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(reservations_security_quota_registry_reset_total[5m])) * 60",
+          "legendFormat": "registry cleared (gives everyone a fresh window!)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 20, "showPoints": "never" } },
+        "overrides": [
+          { "matcher": { "id": "byRegexp", "options": "registry cleared.*" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["sum"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Development secrets?",
+      "description": "Alert 7 (P1) outside local. With the key published in the repository, the passengers' documents are encrypted with something anyone can read: it is the same as having them in plain text. With development tokens, anyone who knows the secret can issue a valid credential.",
+      "gridPos": { "h": 5, "w": 8, "x": 0, "y": 9 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "max(reservations_security_pii_dev_key)", "legendFormat": "encryption key" },
+        { "refId": "B", "expr": "max(reservations_security_jwt_dev_tokens)", "legendFormat": "tokens" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": {
+              "0": { "text": "production", "color": "green", "index": 0 },
+              "1": { "text": "DEVELOPMENT", "color": "red", "index": 1 }
+            } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "text", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "none", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "timeseries",
+      "title": "WARN and ERROR per minute",
+      "description": "The panel that §2 of the design calls \"one of the first things you open when something looks wrong\". A single WARN is not looked at; you act on the rate. An ERROR means a human action is pending: if it shows up a hundred times an hour, it has stopped meaning anything.",
+      "gridPos": { "h": 5, "w": 16, "x": 8, "y": 9 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (level) (count_over_time({service=\"flight-reservations\", level=~\"WARN|ERROR\"}[1m]))",
+          "legendFormat": "{{level}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 30, "showPoints": "never" } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "ERROR" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] },
+          { "matcher": { "id": "byName", "options": "WARN" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } }
+    },
+
+    { "type": "row", "title": "The logs", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 }, "collapsed": false },
+
+    {
+      "type": "timeseries",
+      "title": "What is happening, by event type",
+      "description": "'event' is a query label in Loki thanks to the JSON schema: filtering by fact type does not need a regular expression per message format, which is what the text log forced you to write.",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 15 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (event) (count_over_time({service=\"flight-reservations\", level=~\"$level\"}[1m]))",
+          "legendFormat": "{{event}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 30, "stacking": { "mode": "normal" }, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["sum"] } }
+    },
+
+    {
+      "type": "logs",
+      "title": "Follow a request",
+      "description": "Paste the X-Correlation-Id from the response into the variable above and ALL the lines of that request show up here: those from the Tomcat thread, from the catalog's virtual threads, from the relay and from the consumer. Each line carries its traceId, and clicking it opens the trace in Tempo.",
+      "gridPos": { "h": 14, "w": 24, "x": 0, "y": 22 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service=\"flight-reservations\", level=~\"$level\"} | json | correlationId =~ `(?i).*$correlationId.*`",
+          "queryType": "range"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+# Trivy false positives, in writing.
+#
+# This file exists empty on purpose, for the same reason as
+# 'owasp-suppressions.xml': the day the scanner flags a false positive, the
+# quickest way out must not be removing HIGH from 'trivy.yaml' or deleting the
+# pipeline step. Two one-line changes that turn off the whole gate to solve a
+# single case. With this file in place, the cheap way out is already built and
+# it is the right one.
+#
+# WHEN TO IGNORE
+# Only when the vulnerability does NOT apply, and the reason is written down.
+# Trivy identifies by Maven coordinates, not by fingerprint, so the "it
+# misidentified the jar" case (common in Dependency-Check) almost never
+# happens here. What does happen:
+#
+#   · The vulnerable path is not exercised. You must be able to say which path
+#     it is and why this service does not take it. If you cannot say it, it is
+#     not ignored.
+#
+#   · The CVE is against a component that the dependency brings but this
+#     project does not enable (an optional module, an alternative backend).
+#
+# What is NOT a reason: "there is no fixed version yet", "it is only for
+# development" (test-scope ones are already outside the SBOM), or "it has been
+# breaking the build for three weeks".
+#
+# EVERY ENTRY CARRIES A DATE AND AN EXPIRY. An exception without a date is
+# permanent in practice: there is no way to know whether it is still true.
+#
+# Format:
+#
+#   # 2026-09-25 — who ignores it. Expires 2026-12-31.
+#   # Why it does not apply, with the concrete detail.
+#   CVE-0000-00000
+#
+# Trivy also supports '.trivyignore.yaml', with an 'expired_at' field that the
+# scanner itself honors: when it expires, the CVE breaks the build again on
+# its own. If this file ever has more than two or three entries, it is worth
+# migrating: a date that only lives in a comment depends on someone reading it.

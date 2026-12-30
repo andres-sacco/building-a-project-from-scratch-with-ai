@@ -1,0 +1,12 @@
+# How `context-propagation` learns that it has to carry the MDC along.
+#
+# `ContextRegistry.getInstance()` loads the accessors through ServiceLoader on
+# initialization, so registering it here makes it available to the WHOLE
+# process (including the fan-out unit tests, which do not start Spring)
+# without a registration call that someone could forget to make.
+#
+# It is what makes the `ContextSnapshot.wrap()` of BudgetedCityCatalogFanout
+# propagate the correlationId to the virtual threads and not only the trace
+# context. The half that matters when tracing is off or the request was not
+# sampled is exactly this one.
+com.twa.reservations.infrastructure.logging.MdcThreadLocalAccessor

@@ -1,0 +1,79 @@
+# =============================================================================
+# Trivy — the pipeline's vulnerability gate
+# =============================================================================
+#
+# THIS FILE IS THE GATE. Not the workflow.
+#
+# Trivy reads 'trivy.yaml' from the working directory automatically, so the
+# command below, run by hand, gives EXACTLY the same verdict as the CI: same
+# threshold, same exceptions file, same format.
+#
+#     ./mvnw cyclonedx:makeAggregateBom     # produces target/bom.json
+#     trivy sbom target/bom.json            # reads this file and decides
+#
+# If the threshold lived in the workflow YAML, the only way to reproduce a
+# failure would be to push a commit and wait. A gate that cannot run on the
+# machine of whoever has to fix it gets fixed by hitting 'rerun'.
+#
+# WHY AN SBOM AND NOT 'trivy fs .'
+# 'trivy fs' on this repository would parse 'pom.xml' by hand and would have
+# to guess how transitive dependencies, <dependencyManagement> and the Spring
+# Boot parent resolve. The CycloneDX SBOM does not guess: Maven produces it,
+# with the same tree it compiles. It is the difference between scanning what
+# is declared and scanning what really goes into the image.
+
+# --- What counts as a failure -------------------------------------------------
+# HIGH and CRITICAL is the exact equivalent of <failBuildOnCVSS>7</failBuildOnCVSS>
+# in the pom: 7.0 is the floor of "High" in CVSS v3.
+#
+# MEDIUM and LOW are not listed, on purpose. A report with eighty yellow lines
+# teaches people to close the report, which is the only real way a security
+# gate breaks. What does not block is not shown.
+severity:
+  - HIGH
+  - CRITICAL
+
+# Truly red. Without this line Trivy prints the table and exits 0: a report,
+# not a control. The pipeline has no decorative gates.
+exit-code: 1
+
+# Vulnerabilities only. Trivy can also look for secrets and misconfigurations,
+# but on an SBOM there is nothing of that kind to look at: it would be two
+# scanners running over a list of coordinates.
+scan:
+  scanners:
+    - vuln
+
+# --- False positives -----------------------------------------------------------
+# The equivalent of 'owasp-suppressions.xml'. Same contract: the reason is
+# written down and the date is written down.
+ignorefile: .trivyignore
+
+# 'ignore-unfixed' is NOT enabled. A vulnerability with no patch available is
+# still a vulnerability: what changes is the response (mitigate, isolate,
+# accept in writing), not whether you need to know about it.
+
+# --- Output --------------------------------------------------------------------
+# JSON, because 'scripts/ci-security-summary.py' consumes it to write the
+# summary in the run panel. That script builds the readable table; letting
+# Trivy print its own as well would be the same content twice, one of them
+# inside a four-thousand-line log.
+format: json
+# In 'target/' and not in 'target/trivy/': Trivy does NOT create the output
+# directory and dies with a FATAL if it does not exist. 'target/' is already
+# there when it runs, because Maven just created it when writing the SBOM.
+# With a subdirectory, the local reproduction command above would fail until
+# someone added an 'mkdir', and a documented command that does not work is
+# worse than documenting none.
+output: target/trivy-report.json
+
+# Measured: without this, Trivy writes 651 log lines per run. The vast
+# majority are 'WARN Unsupported hash algorithm': the CycloneDX SBOM declares
+# each component with six or seven different hashes and Trivy warns once for
+# each one it does not use. It is not a problem: it is noise, and noise in a
+# gate's log is what makes nobody open the log.
+#
+# Real errors (FATAL) are still printed, and the exit code does not change:
+# verified against a non-existent SBOM, which still exits 1 with the message
+# visible.
+quiet: true

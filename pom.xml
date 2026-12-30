@@ -1,0 +1,888 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.5.7</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.twa</groupId>
+    <artifactId>flight-reservations</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <name>flight-reservations</name>
+    <description>Flight reservation system - skeleton with hexagonal architecture</description>
+
+    <properties>
+        <java.version>21</java.version>
+        <archunit.version>1.2.1</archunit.version>
+        <!--
+          2.8.x line: it is the one that goes with Spring Boot 3.5. 3.x already
+          targets Boot 4 / Spring Framework 7 and does not start with this parent.
+        -->
+        <springdoc.version>2.8.17</springdoc.version>
+        <!--
+          Resilience4j 2.2.0: the last of the 2.x line, compiled for Java 17+ and
+          with no Spring dependencies. A fixed version and not a range: the threshold
+          of a circuit is a design decision and cannot change meaning in a
+          reproducible build. Apache 2.0 license, no external service or paid plan.
+        -->
+        <resilience4j.version>2.2.0</resilience4j.version>
+        <!--
+          logstash-logback-encoder: the JSON encoder of the log schema. A FIXED
+          version and not a range, and declared here because the Spring Boot BOM does
+          not manage it. The log schema is a contract (there are queries, panels and
+          alerts written against its field names) and the default providers of this
+          library change between major versions: a silent upgrade would rename fields
+          without anything failing until the day of the incident. 8.1 is the line
+          that goes with Logback 1.5.x, which is what Boot 3.5 brings. Apache 2.0 /
+          MIT license, no external service.
+        -->
+        <logstash.encoder.version>8.1</logstash.encoder.version>
+        <exec.plugin.version>3.5.0</exec.plugin.version>
+
+        <!--
+          JaCoCo: the agent that measures which lines the suite executes. It is
+          needed because Sonar does NOT measure coverage: it imports it. Without a
+          jacoco.xml to read, the analysis still uploads and publishes 0.0%, which is
+          worse than publishing nothing, because it is a number that looks measured.
+        -->
+        <jacoco.version>0.8.15</jacoco.version>
+
+        <!--
+          The Sonar scanner. A FIXED version for the same reason as the rest of
+          this pom: the analysis produces a number that blocks pull requests, and
+          that number cannot change its definition because someone published a new
+          version on a Tuesday.
+        -->
+        <sonar.plugin.version>5.8.0.7211</sonar.plugin.version>
+
+        <!--
+          Spotless: the formatter. 'spotless:check' fails if a file is not the way
+          the formatter would leave it; 'spotless:apply' fixes it. Having the same
+          tool check and fix is the point: a linter that only points things out
+          starts a discussion about style, and one that also formats ends it.
+        -->
+        <spotless.version>3.10.2</spotless.version>
+
+        <!--
+          palantir-java-format and NOT google-java-format, which is the default in
+          almost every example.
+
+          The reason is measurable: this code is written with 4-space indentation and
+          the 99th percentile of line length is 107 characters. google-java-format
+          enforces 2 spaces and 100 columns, so it would reformat every single line
+          of the 328 files. palantir uses 4 spaces and 120 columns (the convention the
+          code is already written in) and the reformatting is limited to what was
+          really inconsistent.
+
+          Neither of them is configurable, and that is on purpose too: a formatter
+          with options is a style discussion waiting to happen.
+        -->
+        <palantir.format.version>2.99.0</palantir.format.version>
+
+        <!--
+          CycloneDX: writes the project SBOM, the RESOLVED dependency tree,
+          transitive dependencies included, with the exact Maven coordinates of each
+          one.
+
+          WHY THERE IS AN SBOM AND NOT ONLY A SCANNER
+          A scanner that looks at a DIRECTORY is useless here: a clean checkout of
+          this repository has ZERO .jar files (the wrapper is
+          'distributionType=only-script'), so it would not find a single Java
+          artifact and would report that there is nothing, a green check that tested
+          nothing. The SBOM flips the problem: Maven produces it, and Maven does know
+          what gets resolved, and the scanner reads an exact list instead of guessing
+          by looking at the disk.
+
+          'includeTestScope' stays false, which is its default: a CVE in
+          Testcontainers, JUnit or assertj does not get fixed, because none of that
+          goes into the image (the Dockerfile copies the runtime classpath and
+          nothing else). It is the same criterion as 'skipTestScope' in
+          Dependency-Check, and that is why both scans look at the same set.
+
+          The SBOM is also published as a run artifact: it is what you need the day
+          a CVE is published and you have to answer "does this version have it?"
+          without rebuilding anything.
+        -->
+        <cyclonedx.version>2.9.3</cyclonedx.version>
+
+        <!--
+          OWASP Dependency-Check: matches the resolved dependency tree against the
+          NVD vulnerability database.
+
+          IT IS NO LONGER THE PULL REQUEST GATE. Trivy is, which reads the CycloneDX
+          SBOM and takes seconds. Dependency-Check moved to a NIGHTLY workflow
+          ('.github/workflows/security-nightly.yml') for a reason that is not speed
+          but coverage, and the two tools do not see the same thing:
+
+            · Trivy identifies each dependency by its declared COORDINATES
+              (groupId:artifactId:version). It is exact and produces almost no false
+              positives, but it does not see a jar that embedded another jar inside
+              (shading, vendoring): for Trivy that content does not exist.
+
+            · Dependency-Check identifies by FINGERPRINT (hash, metadata, file
+              name). It sees what is embedded, and that is exactly the other one's
+              blind spot. The price is the NVD database (hundreds of megabytes that
+              must be downloaded and indexed) and a considerably higher false
+              positive rate.
+
+          Putting the slow one on the critical path of every pull request to cover a
+          rare case is what makes people route around a pipeline. Running at night
+          against 'main', coverage is kept and the cost is paid by a runner nobody
+          is waiting for.
+
+          The MAVEN PLUGIN is used and not the CLI for the same reason an SBOM is
+          generated: the plugin runs inside Maven and sees the resolved tree.
+        -->
+        <dependency.check.version>13.0.0</dependency.check.version>
+
+        <!--
+          Project coordinates in SonarQube Cloud. They go here and not in the
+          workflow so that 'sonar:sonar' can be run by hand against the same project,
+          and so there are not two places to get wrong. The only thing NOT here is
+          the token.
+        -->
+        <sonar.host.url>https://sonarcloud.io</sonar.host.url>
+        <sonar.organization>adschosen-github</sonar.organization>
+        <sonar.projectKey>andres-sacco_building-a-project-from-scratch-with-ai</sonar.projectKey>
+
+        <!--
+          Where Sonar reads coverage from. It is the MERGED report of unit and
+          integration tests: pointing it only at the surefire one would discount
+          everything the *IT tests cover (which are the ones that exercise the
+          outbound adapters against real PostgreSQL and RabbitMQ) and would make the
+          infrastructure layer look untested.
+        -->
+        <sonar.coverage.jacoco.xmlReportPaths>${project.build.directory}/site/jacoco-merged/jacoco.xml</sonar.coverage.jacoco.xmlReportPaths>
+
+        <!--
+          Where Sonar reads the test RESULTS from (how many ran, how many failed,
+          how long they took). The default is only 'target/surefire-reports':
+          without also naming the failsafe one, the 148 integration tests would not
+          be counted and the panel would say the project has 650 tests instead of
+          798.
+
+          'sonar.exclusions' is not declared for the test classes: in a Maven
+          project, Sonar already derives 'sonar.sources' from src/main and
+          'sonar.tests' from src/test from the POM itself, and analyzes them with
+          different rules. Excluding them by hand would only stop them from being
+          analyzed as tests.
+        -->
+        <sonar.junit.reportPaths>${project.build.directory}/surefire-reports,${project.build.directory}/failsafe-reports</sonar.junit.reportPaths>
+        <!-- The PII gate needs 'sh'. Turn it off with -Dpii.gate.skip=true. -->
+        <pii.gate.skip>false</pii.gate.skip>
+    </properties>
+
+    <dependencies>
+        <!--
+          Web starter: starts embedded Tomcat and serves the endpoints of the
+          inbound REST adapter on the configured port (8080).
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!--
+          Bean Validation: validates the inbound DTOs declaratively, so that a
+          malformed request is rejected with 400 at the edge and never reaches the
+          use case.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
+        <!--
+          Security: the filter chain at the edge. It brings the default 'denyAll',
+          the security headers and the point where it is decided who reaches each
+          endpoint.
+
+          Per-resource authorization (who can see or touch WHICH reservation) is not
+          here: it is a business rule and lives in the domain
+          (ReservationAccessPolicy). HexagonalArchitectureTest checks that no Spring
+          Security class leaks inward.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+
+        <!--
+          OAuth2 resource server: validates the Bearer token against the issuer's
+          JWKS. A resource server was chosen and not a custom scheme because several
+          frontends and partners consume the API: issuing credentials is the identity
+          provider's problem, and this service only verifies signatures it cannot
+          forge.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-oauth2-resource-server</artifactId>
+        </dependency>
+
+        <!--
+          springdoc: generates the OpenAPI document from the controllers, the DTOs
+          and their validation annotations, and publishes Swagger UI to explore and
+          try it from the browser.
+
+          The '-ui' starter also brings the '-api' one, so the document stays
+          available even if the UI is turned off (springdoc.swagger-ui.enabled).
+        -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+            <version>${springdoc.version}</version>
+        </dependency>
+
+        <!--
+          Persistence: JPA/Hibernate on PostgreSQL. It brings spring-tx, so the
+          @Transactional annotations of the use cases now really demarcate
+          transactions (before, they did nothing because there was no
+          TransactionManager).
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- Versioned migrations: Flyway governs the schema, not Hibernate. -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-postgresql</artifactId>
+        </dependency>
+
+        <!--
+          Redis (Lettuce): support for the distributed cache. It is always on the
+          classpath, but the adapter that uses it is wired only if
+          'reservations.cache.redis.enabled' is true; without that, the cache is the
+          in-memory fallback and the application starts without Redis, just as it
+          starts without the external catalog.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
+        <!--
+          AMQP (RabbitMQ): the broker client. It is always on the classpath, but
+          the real publisher is wired only if 'reservations.messaging.enabled' is
+          true; without that, the publisher that only logs is used and the
+          application starts without a broker, just as it starts without Redis and
+          without the external catalog.
+
+          The client does not cross inward: HexagonalArchitectureTest checks that
+          neither 'domain' nor 'application' depends on org.springframework.amqp or
+          com.rabbitmq.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-amqp</artifactId>
+        </dependency>
+
+        <!--
+          Resilience: ONLY the base modules. 'resilience4j-spring-boot3' is not
+          added on purpose: that module brings AOP and the @CircuitBreaker/@Retry
+          annotations, and a resilience annotation on an application service is
+          exactly what this design does not want to be possible. With the base
+          modules the circuits are wired by hand in 'infrastructure.config', just
+          like the cache and retry decorators, and HexagonalArchitectureTest checks
+          that the library does not leak inward.
+        -->
+        <dependency>
+            <groupId>io.github.resilience4j</groupId>
+            <artifactId>resilience4j-circuitbreaker</artifactId>
+            <version>${resilience4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.resilience4j</groupId>
+            <artifactId>resilience4j-bulkhead</artifactId>
+            <version>${resilience4j.version}</version>
+        </dependency>
+        <!--
+          Publishes the state and the transitions of each circuit as Micrometer
+          series. Without this, an open circuit is only visible in the logs, which is
+          the same as not seeing it.
+        -->
+        <dependency>
+            <groupId>io.github.resilience4j</groupId>
+            <artifactId>resilience4j-micrometer</artifactId>
+            <version>${resilience4j.version}</version>
+        </dependency>
+
+        <!--
+          Prometheus registry. '/actuator/metrics' returns one meter at a time in
+          JSON: it is good for looking, not for alerting. The scrape is published on
+          the management port, which is still not exposed outside: what is opened is
+          reading metrics, not the API surface.
+          The version is pinned by the Spring Boot BOM.
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
+
+        <!--
+          JSON encoder for Logback. It is the only thing needed for the schema from
+          §1 of the design to come out as one object per line: the providers are
+          declared one by one in logback-spring.xml, the defaults are not inherited.
+
+          It lives in 'infrastructure' by construction: no class in the code imports
+          it. The application layer writes key/value pairs with org.slf4j and does
+          not know the destination is JSON; HexagonalArchitectureTest checks it.
+        -->
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
+            <version>${logstash.encoder.version}</version>
+        </dependency>
+
+        <!--
+          Traces: the OpenTelemetry bridge for Micrometer Tracing plus the OTLP
+          exporter. The versions are pinned by the Boot BOM.
+
+          Two things this buys that the correlationId cannot give: the timing chart
+          of the fan-out of up to 8 cities in parallel (§5.1 of the design) and the
+          W3C 'traceparent' propagation to the catalog.
+
+          The EXPORTER is off by default
+          ('management.tracing.export.enabled: false'): without this, an application
+          without Tempo running retries against localhost:4318 and fills the log
+          with errors from the observability system itself. It is turned on together
+          with the 'observability' profile of the compose file.
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing-bridge-otel</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-exporter-otlp</artifactId>
+        </dependency>
+
+        <!--
+          Context propagation to threads that are not the request thread. It is
+          what fixes gap 1 of §0 of the design and finding 11 of the audit:
+          'CompletableFuture.supplyAsync(..., workers)' on virtual threads carries
+          neither the MDC nor the trace context, so the 14 catalog lines went out
+          without a correlationId, precisely the ones you look for when a POST comes
+          out degraded.
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>context-propagation</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!--
+          Spring Security test utilities: the post-processors that inject an
+          authentication into a MockMvc request. They are what make it possible to
+          test the 401, the 403 and, above all, that the 404 for someone else's
+          reservation is indistinguishable from the one for a non-existent
+          reservation.
+        -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Architecture test: checks that the dependencies between layers are not violated. -->
+        <dependency>
+            <groupId>com.tngtech.archunit</groupId>
+            <artifactId>archunit-junit5</artifactId>
+            <version>${archunit.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <!--
+          Testcontainers: the integration tests run against a real PostgreSQL in
+          Docker, which is the only way to really validate the Flyway migrations, the
+          UNIQUE constraints and optimistic locking. They run in the verify phase
+          (failsafe) so that 'mvn test' still does not need Docker.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-testcontainers</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!--
+          Awaitility: the consumer tests wait for an effect that happens on ANOTHER
+          thread (the listener container). Without this you would have to use
+          Thread.sleep with a generous margin, which is slow when it passes and flaky
+          when it does not. The version is pinned by the Spring Boot BOM.
+        -->
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!--
+          Real RabbitMQ in Docker for the messaging integration tests. It is the
+          only way to validate what matters about the broker and cannot be
+          simulated: publisher confirms, 'mandatory' on an exchange without bindings,
+          the TTL of the wait queue and dead-lettering. It runs in the verify phase,
+          like the PostgreSQL one, so that 'mvn test' still does not need Docker.
+        -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>rabbitmq</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <executions>
+                    <!--
+                      build-info: writes META-INF/build-info.properties with the version
+                      and the instant of the build. It is where the mandatory 'version' field
+                      of every log record (§1.2 of the design) and the 'version' of
+                      /actuator/info come from.
+
+                      It comes from the build and not from a constant on purpose: people
+                      forget to update a constant and the log starts lying about which
+                      artifact produced the line, which is precisely the data used to decide
+                      whether the last deployment introduced an incident.
+                    -->
+                    <execution>
+                        <goals>
+                            <goal>build-info</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <!--
+              'mvn test' runs only the unit tests (*Test): fast and without Docker.
+              'mvn verify' adds the integration tests (*IT), which need Docker.
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <configuration>
+                    <!--
+                      The test output goes to a file as well as to the console. It is
+                      what gives the sensitive-data gate something to check: without this,
+                      the only way to verify that the suite does not write an email in
+                      plain text is to watch it run, which is exactly what the audit did by
+                      hand and what this step turns into a build step.
+                    -->
+                    <redirectTestOutputToFile>true</redirectTestOutputToFile>
+                </configuration>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <redirectTestOutputToFile>true</redirectTestOutputToFile>
+                </configuration>
+            </plugin>
+            <!--
+              The sensitive-data gate, as a 'verify' step.
+
+              It runs AFTER failsafe (the 'verify' phase, which follows
+              'integration-test') so it can look at the output of the integration
+              tests as well as the unit tests.
+
+              The tests with ListAppender assert on the records that ONE test
+              triggers; this looks at EVERYTHING the suite wrote, including the
+              context startup and the lines nobody is asserting on. They are two
+              different nets and both are needed.
+
+              'skip' with -Dpii.gate.skip=true for platforms without 'sh'.
+            -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>${exec.plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>pii-log-gate</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <skip>${pii.gate.skip}</skip>
+                            <executable>sh</executable>
+                            <arguments>
+                                <argument>${project.basedir}/scripts/pii-log-gate.sh</argument>
+                                <argument>${project.build.directory}</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!--
+              Coverage, in two measurements and one report.
+
+              TWO agents are needed and not one because surefire and failsafe fork
+              different JVMs and each one writes its own .exec. With a single
+              'prepare-agent', 'mvn verify' measures the unit tests and loses
+              everything the 148 integration tests cover, which are precisely the
+              ones that exercise the adapters against real PostgreSQL and RabbitMQ.
+              The resulting report would show the infrastructure layer almost
+              uncovered and the conclusion would be the opposite of the truth.
+
+              The order matters: 'merge' and 'report' are both in the 'verify'
+              phase and Maven runs them in the order they are declared here. The
+              other way around, 'report' would read a merged file that does not
+              exist yet. And both go AFTER failsafe in this pom, which is what
+              guarantees that jacoco-it.exec is already written.
+
+              Both agents write to the SAME 'argLine' property, which is the
+              default, and not to two different properties. It is not
+              configuration laziness: it is the only path that works.
+
+              If you declare your own <propertyName> and reference it from
+              surefire's <argLine>, you must also declare that property in
+              <properties> so that a build with -Djacoco.skip does not blow up with
+              the unresolved literal... and that declaration is exactly what breaks
+              the mechanism: Maven interpolates <argLine> against <properties> when
+              BUILDING THE MODEL, long before 'prepare-agent' exists, so surefire
+              forks with an empty argLine. The symptom is silent and hard to see:
+              the log says "argLine set to -javaagent:..." and then "Skipping JaCoCo
+              execution due to missing execution data file", the build stays green
+              and Sonar publishes 0.0% coverage.
+
+              With the default, <argLine> is not touched anywhere: surefire and
+              failsafe read the project's 'argLine' property at run time.
+              'prepare-agent' sets it in 'initialize' (surefire uses it, 'test'
+              phase) and 'prepare-agent-integration' overrides it in
+              'pre-integration-test' (failsafe uses it, 'integration-test' phase).
+              Both arrive in time and each one writes its own .exec.
+            -->
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>${jacoco.version}</version>
+                <executions>
+                    <execution>
+                        <id>jacoco-unit</id>
+                        <goals>
+                            <goal>prepare-agent</goal>
+                        </goals>
+                        <configuration>
+                            <destFile>${project.build.directory}/jacoco-ut.exec</destFile>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>jacoco-integration</id>
+                        <goals>
+                            <goal>prepare-agent-integration</goal>
+                        </goals>
+                        <configuration>
+                            <destFile>${project.build.directory}/jacoco-it.exec</destFile>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>jacoco-merge</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>merge</goal>
+                        </goals>
+                        <configuration>
+                            <fileSets>
+                                <fileSet>
+                                    <directory>${project.build.directory}</directory>
+                                    <includes>
+                                        <include>jacoco-*.exec</include>
+                                    </includes>
+                                </fileSet>
+                            </fileSets>
+                            <!--
+                              The destination is NOT called 'jacoco-*.exec' on
+                              purpose: with that name it would match its own input
+                              pattern and every run would be merged with the result
+                              of the previous one, dragging along coverage of code
+                              that no longer exists.
+                            -->
+                            <destFile>${project.build.directory}/merged.exec</destFile>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>jacoco-report</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>report</goal>
+                        </goals>
+                        <configuration>
+                            <dataFile>${project.build.directory}/merged.exec</dataFile>
+                            <outputDirectory>${project.build.directory}/site/jacoco-merged</outputDirectory>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!--
+              Code formatting.
+
+              It is NOT bound to any phase. It could be (it is fast and talks to no
+              service) but then 'mvn test' would fail because of a misplaced brace,
+              and in the pipeline the "Unit tests" job would show up red for a
+              problem that is not about tests. A misattributed failure costs more
+              than the time it takes to find it: it turns into "the tests are
+              flaky".
+
+              So it runs as its own step ('./mvnw spotless:check'), in its own
+              pipeline job, and what says red there is exactly "the formatting".
+
+              To fix it: ./mvnw spotless:apply
+            -->
+            <plugin>
+                <groupId>com.diffplug.spotless</groupId>
+                <artifactId>spotless-maven-plugin</artifactId>
+                <version>${spotless.version}</version>
+                <configuration>
+                    <java>
+                        <palantirJavaFormat>
+                            <version>${palantir.format.version}</version>
+                        </palantirJavaFormat>
+                        <!--
+                          palantir does not remove unused imports: it only sorts
+                          and arranges. A dead import is dead code and the
+                          compiler does not flag it, so this is the only thing in
+                          the block that fixes content as well as formatting.
+                        -->
+                        <removeUnusedImports/>
+                    </java>
+
+                    <!--
+                      The rest of the text files. Today they are all clean,
+                      so this changes nothing: it is here so that it stays
+                      true. A trailing space at the end of a line is invisible
+                      in every editor and pollutes every diff that touches it
+                      afterward.
+                    -->
+                    <formats>
+                        <format>
+                            <includes>
+                                <include>*.md</include>
+                                <include>docs/**/*.md</include>
+                                <include>scripts/**/*.sh</include>
+                                <include>scripts/**/*.py</include>
+                                <include>.github/**/*.yml</include>
+                                <include>src/main/resources/**/*.sql</include>
+                            </includes>
+                            <excludes>
+                                <!--
+                                  docs/api/openapi.yaml is NOT included, and it is
+                                  not an oversight: OpenApiDocumentDumpTest
+                                  REGENERATES it from springdoc, and the pipeline
+                                  compares the committed file against the
+                                  regenerated one byte by byte. If Spotless
+                                  normalized anything in it, springdoc would emit it
+                                  again unnormalized and that comparison would fail
+                                  forever, without anyone touching the API. The same
+                                  applies to any other generated file added later.
+                                -->
+                                <exclude>docs/api/openapi.yaml</exclude>
+                            </excludes>
+                            <trimTrailingWhitespace/>
+                            <endWithNewline/>
+                        </format>
+                    </formats>
+                </configuration>
+            </plugin>
+            <!--
+              The SBOM: the exact list of what goes into the image.
+
+              It is NOT bound to any phase. It is invoked explicitly
+              ('./mvnw cyclonedx:makeAggregateBom') and compiles nothing: it resolves
+              the dependency tree and writes it. Binding it to 'package' would make
+              every local build pay for the full resolution to produce a file that
+              only the scanner consumes.
+
+              'makeAggregateBom' and not 'makeBom': the former aggregates the
+              reactor modules. Today there is only one and they give the same
+              result; the day there are two, 'makeBom' would leave half the tree
+              out without anything failing.
+
+              The scanner that reads it is Trivy, and the threshold it fails on is
+              in 'trivy.yaml', not here and not in the workflow. That file is what
+              makes
+
+                  trivy sbom target/bom.json
+
+              by hand give exactly the same verdict as the CI.
+            -->
+            <plugin>
+                <groupId>org.cyclonedx</groupId>
+                <artifactId>cyclonedx-maven-plugin</artifactId>
+                <version>${cyclonedx.version}</version>
+                <configuration>
+                    <!--
+                      JSON and not XML: it is what Trivy reads without
+                      conversions, and it is what can be diffed between two
+                      runs to see which dependency came in or changed
+                      version.
+                    -->
+                    <outputFormat>json</outputFormat>
+                    <outputDirectory>${project.build.directory}</outputDirectory>
+                    <outputName>bom</outputName>
+                    <!--
+                      The default is already false; it is explicit because it
+                      is a decision, not an omission. See the comment on
+                      'cyclonedx.version' above.
+                    -->
+                    <includeTestScope>false</includeTestScope>
+                    <!--
+                      Without this the plugin writes one line per resolved
+                      dependency: several hundred lines of noise in the CI
+                      log, on top of the only thing you need to read there.
+                    -->
+                    <verbose>false</verbose>
+                </configuration>
+            </plugin>
+            <!--
+              Known vulnerabilities in the dependencies, by FINGERPRINT.
+
+              This no longer runs in the pipeline of every pull request: it runs
+              at night against 'main' ('.github/workflows/security-nightly.yml').
+              The reason is in the comment on 'dependency.check.version', above,
+              and it boils down to the fact that it sees what Trivy does not see
+              (jars embedded inside other jars) at the cost of downloading and
+              indexing the NVD database.
+
+              It is NOT bound to any phase, for the same reason as the Sonar
+              scanner: every local 'mvn verify' would try to talk to the NVD and
+              download a database of hundreds of megabytes. It is invoked
+              explicitly ('./mvnw dependency-check:check').
+
+              WHAT IS SCANNED AND WHAT IS NOT
+              'skipTestScope' stays at its default (true): a CVE in
+              Testcontainers, JUnit or assertj does not get fixed, because none of
+              that goes into the image (the Dockerfile copies the runtime
+              classpath and nothing else). Flagging them red would be noise that
+              teaches people to ignore the whole report, which is the only real
+              way a security gate breaks.
+
+              WHY IT FAILS THE BUILD AND DOES NOT ONLY REPORT
+              A report nobody has to look at is not looked at. With
+              'failBuildOnCVSS' at 7 (the floor of "High" in CVSS v3), a
+              dependency with a high or critical vulnerability turns the job red.
+              The right way out when that happens is to bump the dependency
+              version or, if it is a false positive, suppress it IN WRITING in
+              owasp-suppressions.xml, with its reason and date. The wrong way out
+              is raising this number.
+            -->
+            <plugin>
+                <groupId>org.owasp</groupId>
+                <artifactId>dependency-check-maven</artifactId>
+                <version>${dependency.check.version}</version>
+                <configuration>
+                    <!--
+                      HTML to read, JSON for the step that writes the
+                      workflow summary to parse. Without the JSON, the only
+                      way to know what failed is to download the artifact and
+                      open it in a browser.
+                    -->
+                    <formats>
+                        <format>HTML</format>
+                        <format>JSON</format>
+                    </formats>
+                    <outputDirectory>${project.build.directory}/dependency-check</outputDirectory>
+                    <!--
+                      The NVD database, OUTSIDE '~/.m2/repository'. Its
+                      default location is inside it, and that made the Maven
+                      repository cache (the one 'setup-java' manages, shared
+                      by every job) swallow several gigabytes of
+                      vulnerability database on every run. Two caches on the
+                      same path do not add up: they evict each other.
+                    -->
+                    <dataDirectory>${user.home}/.cache/dependency-check</dataDirectory>
+                    <failBuildOnCVSS>7</failBuildOnCVSS>
+                    <suppressionFiles>
+                        <suppressionFile>${project.basedir}/owasp-suppressions.xml</suppressionFile>
+                    </suppressionFiles>
+                    <!--
+                      The NVD key, read from the ENVIRONMENT and not from a -D
+                      on the command line: a -D stays in the process argv and
+                      anything that lists processes on the runner sees it.
+                      Without a key, the NVD throttles to the point where the
+                      initial download takes between thirty and sixty minutes
+                      and fails often; with a key it takes a couple of
+                      minutes.
+                    -->
+                    <nvdApiKey>${env.NVD_API_KEY}</nvdApiKey>
+                    <!--
+                      Analyzers that add nothing here and cost time: this
+                      project has no .NET, Node, Ruby or Python.
+                    -->
+                    <assemblyAnalyzerEnabled>false</assemblyAnalyzerEnabled>
+                    <nodeAnalyzerEnabled>false</nodeAnalyzerEnabled>
+                    <retireJsAnalyzerEnabled>false</retireJsAnalyzerEnabled>
+                </configuration>
+            </plugin>
+            <!--
+              The Sonar scanner. It is NOT bound to any phase: it is invoked
+              explicitly ('./mvnw sonar:sonar') after the build produced the
+              classes and the coverage. Binding it to a phase would make every
+              local 'mvn verify' try to talk to sonarcloud.io and fail for lack of
+              a token.
+            -->
+            <plugin>
+                <groupId>org.sonarsource.scanner.maven</groupId>
+                <artifactId>sonar-maven-plugin</artifactId>
+                <version>${sonar.plugin.version}</version>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <compilerArgs>
+                        <arg>-parameters</arg>
+                        <!-- 'serial' is excluded: these exceptions are not serialized. -->
+                        <arg>-Xlint:all,-serial</arg>
+                    </compilerArgs>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

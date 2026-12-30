@@ -1,0 +1,206 @@
+# =============================================================================
+# flight-reservations — deep dependency scan, every night
+# =============================================================================
+#
+# WHY THIS FILE EXISTS
+# The CI pipeline scans the dependencies with Trivy over the CycloneDX SBOM.
+# It is exact and takes seconds, but it identifies each dependency by its
+# declared COORDINATES (groupId:artifactId:version). A jar that embedded
+# another jar inside (shading, vendoring, a third-party uber-jar) is invisible
+# to that method: the coordinates say one thing and the content is another.
+#
+# OWASP Dependency-Check identifies by FINGERPRINT (hash, metadata, file name)
+# and does see it. The price is the NVD database: hundreds of megabytes that
+# must be downloaded, indexed and kept up to date, plus an API key. That is
+# what made the scan take minutes on every pull request.
+#
+# The answer was not cutting coverage: it was taking the slow one off the
+# critical path. At night, against 'main', nobody is waiting for this result.
+#
+# A SECOND REASON, AND NOT A MINOR ONE
+# CI runs when someone pushes a commit. CVEs are published whenever they are
+# published. A repository that gets no commits for two weeks learns nothing for
+# two weeks, even if one of its dependencies became critical on Tuesday. This
+# workflow scans today's 'main' against today's database, whether the code was
+# touched or not.
+
+name: Security (nightly)
+
+on:
+  schedule:
+    # 03:17 UTC. The minutes are not decorative: GitHub queues the crons of
+    # every repository and the ones on the hour compete with each other, with
+    # delays of half an hour or more. An arbitrary minute avoids that queue.
+    - cron: '17 3 1 1 *'
+
+  # By hand, to be able to check it without waiting until tomorrow. It is also
+  # how the gate is verified: add a vulnerable dependency on purpose, trigger
+  # this workflow and confirm that it turns red.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: '21'
+  JAVA_DISTRIBUTION: temurin
+  MAVEN_ARGS: '-B -ntp --errors'
+
+jobs:
+
+  deep-scan:
+    name: OWASP Dependency-Check on main
+    runs-on: ubuntu-24.04
+    # Thirty minutes and not ten: the first run, with an empty NVD cache,
+    # downloads the whole database. The following ones take ~2 minutes. Here
+    # that number costs nobody any time, which is the whole point.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # To open the issue when it finds something. It is the only extra
+      # permission and only one step uses it.
+      issues: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: JDK ${{ env.JAVA_VERSION }} + Maven repository cache
+        uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
+
+      - name: Today's date, for the cache key
+        id: date
+        # The cache key CANNOT include 'github.run_id': it is unique per run,
+        # so the primary key would never hit and every run would write a new
+        # entry of gigabytes. What is needed is a key that changes ONCE A DAY,
+        # which is the pace at which the NVD publishes.
+        run: echo "today=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: NVD database cache
+        # It is THE optimization of this job. Without a cache, every run
+        # downloads and indexes the whole database again; with a cache, it
+        # only asks for the delta.
+        #
+        # 'restore-keys' makes it start from yesterday's key instead of from
+        # zero when today's key does not exist yet. Without the date in the
+        # key, the cache would freeze on the first day and the scan would look
+        # at an old database, accepting dependencies that already have a
+        # published CVE.
+        #
+        # The path is NOT inside '~/.m2/repository': '<dataDirectory>' in the
+        # pom sets it. In there it clashed with the cache that 'setup-java'
+        # manages, and two caches on the same path do not add up: they evict
+        # each other.
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/dependency-check
+          key: nvd-${{ runner.os }}-${{ steps.date.outputs.today }}
+          restore-keys: |
+            nvd-${{ runner.os }}-
+
+      - name: OWASP Dependency-Check
+        id: depcheck
+        env:
+          # The key comes in through the environment; the pom reads it with
+          # ${env.NVD_API_KEY}. It is not passed with -D: a -D stays in the
+          # process argv and anything that lists processes on the runner sees
+          # it.
+          #
+          # It is free and you request it at https://nvd.nist.gov/developers/request-an-api-key
+          #
+          # This workflow runs on 'schedule' and on 'workflow_dispatch', both
+          # always in the context of the repository: there is no way for a fork
+          # to trigger it, so the secret is always available here. That was the
+          # other reason why this scan could not live in the pull request
+          # pipeline.
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${NVD_API_KEY}" ]; then
+            echo "::error::The NVD_API_KEY secret is missing. Without a key, the NVD throttles to the point where the initial download takes between 30 and 60 minutes and fails often; this job would die on a timeout without saying anything useful. Request one for free at https://nvd.nist.gov/developers/request-an-api-key and add it in Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+          # 'dependency-check:check' and not a lifecycle phase: the plugin
+          # resolves the dependency tree on its own and does not need the
+          # project to be compiled.
+          #
+          # The threshold (failBuildOnCVSS), the formats, the data directory,
+          # the suppressions file and the disabled analyzers are in the pom,
+          # not here: that way './mvnw dependency-check:check' by hand gives
+          # exactly the same result as this workflow.
+          ./mvnw ${MAVEN_ARGS} dependency-check:check
+
+      - name: Summary in the workflow panel
+        if: ${{ always() }}
+        run: python3 scripts/ci-security-summary.py target/dependency-check/dependency-check-report.json
+
+      - name: Upload the report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dependency-check-report-${{ github.run_id }}
+          # The HTML is the browsable report, with the detail per CVE and the
+          # evidence of why Dependency-Check identified each jar the way it
+          # did, which is what you need to look at to decide whether something
+          # is a false positive.
+          path: target/dependency-check/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Open an issue if it found something
+        # A nightly workflow that fails silently is worse than not having one:
+        # nobody looks at the Actions tab of a healthy repository, so the red
+        # at 03:17 is discovered weeks later. The issue is what makes this scan
+        # exist for someone.
+        #
+        # 'failure()' and not 'always()': only when the scan found something
+        # above the threshold or died trying.
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          title="Nightly Dependency-Check red — $(date -u +%Y-%m-%d)"
+
+          # The label must exist before using it: 'gh issue create' with a
+          # non-existent label fails, and this step already runs on the error
+          # path. Losing the warning because of a missing label would be the
+          # worst way to lose it. '--force' creates it or leaves it as it is,
+          # without failing in either case.
+          gh label create security --color B60205 --description "Dependency scan findings" --force
+
+          # If there is already an open one from the previous day, comment there
+          # instead of opening a new one. One issue per night for two weeks is
+          # how the team ends up filtering out the whole label.
+          existing="$(gh issue list --state open --label security --search 'Nightly Dependency-Check in:title' --json number --jq '.[0].number // empty')"
+
+          body="$(printf '%s\n' \
+            "The deep dependency scan against \`main\` ended in red." \
+            "" \
+            "**Run:** ${RUN_URL}" \
+            "" \
+            "The detail is in the run summary and in the HTML report left as an" \
+            "artifact. What this scan finds and the pipeline scan does not are" \
+            "dependencies identified by fingerprint: typically a jar embedded inside" \
+            "another one." \
+            "" \
+            "**Right way out:** bump the dependency version. If it is a false" \
+            "positive (Dependency-Check produces them quite a bit more often than Trivy)," \
+            "suppress it in \`owasp-suppressions.xml\` with its reason and date.")"
+
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --body "${body}"
+          else
+            gh issue create --title "${title}" --label security --body "${body}"
+          fi

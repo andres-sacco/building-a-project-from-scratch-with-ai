@@ -1,0 +1,211 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The log schema, as a contract.
+
+  This file is the piece that unblocks the rest of the observability: before
+  it existed, the `correlationId` was in the MDC and did not appear in any line
+  (finding 8 of the audit), so `CorrelationIdFilter`, the MDC restore of the
+  relay and the one of the consumer could not even be verified.
+
+  Two decisions that are not about style:
+
+  1. The providers are declared ONE BY ONE and the encoder defaults are not
+     inherited. The defaults change between library versions, and a field that
+     gets renamed on its own breaks every query, every panel and every alert
+     written against it, without anything failing until the day of the
+     incident.
+
+  2. The `stack_trace` goes through `ShortenedThrowableConverter`, which besides
+     bounding the length EXCLUDES the frames of the framework packages. The
+     exception message still goes out, and that is why the messages that could
+     carry personal data were fixed at the source (findings 1 to 6): truncation
+     does not remove the message, which is the first line.
+
+  Profiles: `local` and `dev` write readable text to the console; any OTHER
+  environment (including the default profile the test suite runs with) writes
+  JSON, and there it cannot be turned off.
+
+  It is a deliberate deviation from §1.1 of the design, which asked for JSON
+  everywhere with the argument that "a different format in development is a
+  schema that is only tested in production". The argument is correct, and that
+  is why the deviation comes with its compensation: the schema is under test on
+  every `mvn verify` (the suite runs with the default profile, which is JSON,
+  and LogSchemaTest loads THIS file) and `LOG_FORMAT=json` forces JSON in local
+  too without changing profiles. What is gained is that `spring-boot:run` on
+  your own machine stays readable without a `| jq` in the middle.
+-->
+<configuration>
+
+    <!--
+      The three common fields that come from the configuration. `defaultValue`
+      on all three: during the earliest startup the Environment has not resolved
+      anything yet, and without a default the field would go out with the
+      literal `${...}` inside exactly in the `startup.wiring` lines, which are
+      the first ones someone looks at when "it does not work in this
+      environment".
+    -->
+    <springProperty scope="context" name="serviceName" source="spring.application.name"
+                    defaultValue="flight-reservations"/>
+    <springProperty scope="context" name="environment" source="reservations.environment"
+                    defaultValue="local"/>
+    <springProperty scope="context" name="buildVersion" source="reservations.build-version"
+                    defaultValue="unknown"/>
+
+    <!--
+      `instance` comes from the container HOSTNAME, which is what the
+      orchestrator sets and what identifies the pod in a panel. Logback already
+      exposes `HOSTNAME` as a context property, so there is no need to read the
+      environment.
+    -->
+    <property name="instanceName" value="${HOSTNAME:-local}"/>
+
+    <!--
+      The schema encoder. One JSON object per line, one field per piece of
+      data, and the `message` as fixed text: the data no longer travels
+      interpolated inside the message.
+    -->
+    <appender name="json" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="net.logstash.logback.encoder.LoggingEventCompositeJsonEncoder">
+            <providers>
+                <!-- UTC and milliseconds: the local offset of the default format
+                     makes two instances in different time zones incomparable. -->
+                <timestamp>
+                    <fieldName>@timestamp</fieldName>
+                    <timeZone>UTC</timeZone>
+                    <pattern>yyyy-MM-dd'T'HH:mm:ss.SSS'Z'</pattern>
+                </timestamp>
+                <logLevel>
+                    <fieldName>level</fieldName>
+                </logLevel>
+                <loggerName>
+                    <fieldName>logger</fieldName>
+                    <shortenedLoggerNameLength>40</shortenedLoggerNameLength>
+                </loggerName>
+                <message>
+                    <fieldName>message</fieldName>
+                </message>
+                <threadName>
+                    <fieldName>thread</fieldName>
+                </threadName>
+
+                <!-- The four common ones from §1.2. They come from the build and
+                     the configuration, not from a constant in the code. -->
+                <pattern>
+                    <omitEmptyFields>true</omitEmptyFields>
+                    <pattern>
+                        {
+                          "service": "${serviceName}",
+                          "env": "${environment}",
+                          "version": "${buildVersion}",
+                          "instance": "${instanceName}"
+                        }
+                    </pattern>
+                </pattern>
+
+                <!--
+                  The MDC: `correlationId`, `actorRef`, `job`, and
+                  `traceId`/`spanId` when the trace is sampled. It is the seam
+                  of the whole investigation, and the reason this file exists.
+
+                  `clientIp` is EXCLUDED, and it is not an oversight. It is in
+                  the MDC because the audit adapter reads it from there, but it
+                  is personal data: writing it on every line multiplies it by
+                  the log volume without buying anything (a cache DEBUG does
+                  not need the client IP) and gives the log retention to data
+                  the design limits to 30 days. Where it is written is in
+                  `event=http.request`, which is where it helps investigate
+                  abuse, and there `RequestLogFilter` puts it as an explicit
+                  field.
+                -->
+                <mdc>
+                    <excludeMdcKeyName>clientIp</excludeMdcKeyName>
+                </mdc>
+
+                <!-- The pairs of `log.atInfo().addKeyValue(...)`, each one as its
+                     own field of the root object. Without `fieldName`, which
+                     would nest them under a key and force writing `kv.event`
+                     in every query. -->
+                <keyValuePairs/>
+
+                <!-- The structured markers of `net.logstash`, if they are ever
+                     used from infrastructure. The application does NOT use
+                     them: it uses `org.slf4j`, and ArchUnit enforces it. -->
+                <arguments/>
+
+                <stackTrace>
+                    <fieldName>stack_trace</fieldName>
+                    <throwableConverter class="net.logstash.logback.stacktrace.ShortenedThrowableConverter">
+                        <maxDepthPerThrowable>30</maxDepthPerThrowable>
+                        <maxLength>4096</maxLength>
+                        <shortenedClassNameLength>40</shortenedClassNameLength>
+                        <!-- Framework noise explains no incident and does
+                             multiply the cost per line. -->
+                        <exclude>^sun\.reflect\..*\.invoke</exclude>
+                        <exclude>^net\.sf\.cglib\.proxy\.MethodProxy\.invoke</exclude>
+                        <exclude>^org\.springframework\.aop\..*</exclude>
+                        <exclude>^org\.apache\.catalina\..*</exclude>
+                        <exclude>^org\.apache\.tomcat\..*</exclude>
+                        <rootCauseFirst>true</rootCauseFirst>
+                    </throwableConverter>
+                </stackTrace>
+            </providers>
+        </encoder>
+    </appender>
+
+    <!--
+      Which appender is plugged in.
+
+      In `local` and `dev`, the readable one; `LOG_FORMAT=json` forces the other
+      one without changing profiles, which is how you verify on your own
+      machine what will go out in production:
+
+          LOG_FORMAT=json ./mvnw spring-boot:run | jq -r '.correlationId + " " + .event'
+
+      In any other environment (including the default profile the test suite
+      runs with) it is JSON and it cannot be turned off: the schema has to be
+      under test on every `mvn verify`, not only in production.
+    -->
+    <springProfile name="local,dev">
+        <!--
+          The readable format lives INSIDE the development profile, and not
+          outside, for a practical reason: an appender that is declared and not
+          referenced makes Logback write a configuration WARN on every startup
+          of any other environment. A warning that always appears and means
+          nothing is noise in the first place you look when something does not
+          work.
+
+          It carries the `correlationId` and the explicit key/value pairs: if
+          the development format did not show the fields you investigate on,
+          the schema would be tested for the first time in production, which is
+          exactly what this design wanted to avoid.
+        -->
+        <appender name="console" class="ch.qos.logback.core.ConsoleAppender">
+            <encoder>
+                <pattern>%d{HH:mm:ss.SSS} %5p [%X{correlationId:-—}] %-40.40logger{39} : %m %kvp%n%wEx</pattern>
+            </encoder>
+        </appender>
+        <property name="rootAppender" value="${LOG_FORMAT:-console}"/>
+    </springProfile>
+    <springProfile name="!local &amp; !dev">
+        <property name="rootAppender" value="json"/>
+    </springProfile>
+
+    <root level="INFO">
+        <appender-ref ref="${rootAppender}"/>
+    </root>
+
+    <!--
+      Third-party loggers, which `logging.level.com.twa.reservations` does not
+      reach (finding 33).
+
+      `PageNotFound` writes a WARN for every 405 and every 415, that is, for the
+      system working: it gets into the "WARN per minute" panel and pollutes it.
+      The written decision is that a client error the API already answers
+      correctly is not a WARN of ours.
+    -->
+    <logger name="org.springframework.web.servlet.PageNotFound" level="ERROR"/>
+    <!-- The same criterion: a malformed body already goes out as 400 with its
+         ProblemDetail, and the §4 handler counts it. -->
+    <logger name="org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver"
+            level="ERROR"/>
+</configuration>

@@ -1,0 +1,521 @@
+# Development infrastructure. Nothing needs to be installed by hand:
+#
+#   cp .env.example .env        local credentials (.env is not versioned)
+#   docker compose up -d        starts PostgreSQL, Redis, RabbitMQ and the catalog
+#   docker compose down         stops them (keeps the data)
+#   docker compose down -v      stops them and deletes the data
+#
+# The application also runs in a container, behind the 'app' profile:
+#
+#   docker compose --profile app up -d --build     the whole system
+#
+# Without the profile, this file does exactly the same as before: it starts
+# the infrastructure and leaves 8080 free for whoever runs the application
+# from the IDE or with './mvnw spring-boot:run'. The two flows coexist and
+# choosing one is explicit.
+#
+# The observability backend is separate, behind a profile:
+#
+#   docker compose --profile observability up -d
+#
+# The application is started separately, with two variables: one so that the
+# scrape can read /actuator/prometheus without a token and another one to
+# export the traces.
+#
+#   METRICS_SCRAPE_OPEN=true TRACING_EXPORT_ENABLED=true LOG_FORMAT=json \
+#     ./mvnw spring-boot:run > docker/logs/app.log
+#
+#   Prometheus  http://127.0.0.1:9091   metrics and the Alerts tab
+#   Grafana     http://127.0.0.1:3000   panels. You get in without logging in
+#                                       as a Viewer; to edit, admin /
+#                                       reservations-local
+#                                       (GRAFANA_USERNAME / GRAFANA_PASSWORD)
+#   Loki        http://127.0.0.1:3100   log index
+#   Tempo       http://127.0.0.1:4318   OTLP/HTTP for the traces
+#
+# It is behind a profile and not on by default for two reasons: the four
+# containers at rest are ~600 MB of RAM, and the everyday compose must keep
+# starting what is needed to RUN the application, not to observe it. The
+# application starts and the tests pass without any of these four, just as
+# they start without Redis, without a broker and without the catalog.
+#
+# All four are OSS and run entirely locally: none of them asks for an account
+# or a paid plan.
+#
+# The default values match those in src/main/resources/application.yml, so
+# 'mvn spring-boot:run' connects without configuring anything else.
+#
+# No credential is written here. What there is are references to the
+# environment with a development default (${VAR:-value}), which is what allows
+# rotating them without a commit and keeping them out of the git history and
+# out of the image. The .env file is in .gitignore: it is the only place where
+# the local values live, and in any other environment the secrets manager sets
+# them.
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: reservations-postgres
+    environment:
+      POSTGRES_DB: ${DB_NAME:-reservations}
+      POSTGRES_USER: ${DB_USERNAME:-reservations}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-reservations}
+      # Fails fast if someone tries to connect without a password.
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # Lets other services wait until the database accepts connections,
+      # instead of failing at startup.
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-reservations} -d ${DB_NAME:-reservations}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  # Distributed cache. The application starts without it anyway (it falls back
+  # to the in-process memory cache) but with Redis there is a single cache for
+  # all instances and it survives restarts.
+  redis:
+    image: redis:7-alpine
+    container_name: reservations-redis
+    # Published only on the loopback interface. A Redis reachable from the
+    # network is a Redis someone poisons: whoever writes 'rsv:ver:{id}' forces
+    # a 304 over stale data or an avoidable 409, and by flushing the catalog
+    # cache drags the system into the pool exhaustion scenario.
+    #
+    # In any real environment this is not published: Redis lives on the
+    # private network and with TLS.
+    ports:
+      - "127.0.0.1:6379:6379"
+    # The two conditions of the free tier the cache is sized against are
+    # replicated here, so that the local environment looks like production in
+    # the only thing that matters: what happens when memory fills up.
+    #
+    #   maxmemory 30mb    the cap of a typical free plan
+    #   allkeys-lru       when full it evicts the least used, instead of
+    #                     starting to reject writes (which is what
+    #                     'noeviction', the default, does) and leaving the
+    #                     cache frozen
+    #
+    # With the TTLs and the sizes estimated in ADR 0001 (tens of KB for the
+    # catalog, hundreds of KB for the totals, ~90 B per hot reservation) this
+    # should never kick in; if it does, the evictions metric shows it before
+    # it is noticed as latency.
+    #
+    # 'requirepass' on top of the network: without a password, any process on
+    # the same machine (a neighboring container, a script) has full access.
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:-reservations-local}
+      - --maxmemory
+      - 30mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --save
+      - ""
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-reservations-local}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+    # No volume on purpose: it is a cache. Whatever is inside can be lost with
+    # no consequences, and persisting it would only add I/O and one more piece
+    # of state to clean between runs. That is also why '--save ""' turns off
+    # RDB.
+
+  # Messaging broker. The application starts without it anyway (events pile
+  # up in the outbox_message table and the relay publishes them when it comes
+  # back) but without a broker they go nowhere.
+  #
+  # Management console: http://localhost:15672 (same credentials). It is where
+  # you look at the queues, the DLQ depth and the content of a dead message.
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    container_name: reservations-rabbitmq
+    hostname: reservations-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBIT_USERNAME:-reservations}
+      RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD:-reservations-local}
+      # Quorum queues need a stable node name: without a fixed 'hostname',
+      # every recreation of the container generates a new one and the volume
+      # with the durable messages is orphaned.
+      RABBITMQ_NODENAME: rabbit@reservations-rabbitmq
+    # Published only on the loopback interface, for the same reason as Redis:
+    # a broker reachable from the network is a broker where anyone publishes a
+    # 'reservation.cancelled' (or subscribes to the notifications queue and
+    # reads every passenger's route and travel date).
+    #
+    # In any real environment this is not published: the broker lives on the
+    # private network, with TLS and with its own credential per service.
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    # With a volume, unlike Redis: here nothing is disposable. A pending
+    # notification lost on a broker restart is a notification the user never
+    # receives, and that is exactly what the outbox is trying to avoid.
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # Flight catalog (simulated external service) and its MySQL database.
+  api-catalog:
+    image: adschosen/api-catalog:1.1.0
+    container_name: api-catalog
+    ports:
+      - "6070:6070"
+    depends_on:
+      - api-catalog-db
+    restart: always
+
+  # Catalog database. It is internal to the simulated service: nobody else
+  # needs to reach it, so it does not publish a port to the machine. It used
+  # to expose 3310 with the root password written here.
+  api-catalog-db:
+    image: mysql:8.0
+    container_name: api-catalog-db
+    environment:
+      MYSQL_DATABASE: flights_catalog
+      MYSQL_ROOT_PASSWORD: ${CATALOG_DB_ROOT_PASSWORD:-muppet}
+    expose:
+      - "3306"
+    restart: always
+
+  # ------------------------------------------------------------------
+  # Observability backend. 'observability' profile.
+  # ------------------------------------------------------------------
+
+  # Scrapes /actuator/prometheus every 15 s and evaluates the rules in
+  # docker/prometheus/rules/reservations.yml.
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: reservations-prometheus
+    profiles: ["observability"]
+    # 9091 outside: 9090 on the machine is the application's MANAGEMENT port,
+    # and taking it would make Prometheus scrape itself.
+    #
+    # Only on loopback, like Redis and RabbitMQ and for the same reason: a
+    # Prometheus reachable from the network publishes business volumes (how
+    # many reservations per minute, how many fail) without asking for
+    # anything.
+    ports:
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./docker/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    # The application runs OUTSIDE Docker ('mvn spring-boot:run'), so from
+    # inside the container 'localhost' is the container. This is what makes
+    # the target work on Linux and not only on Docker Desktop.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # 7 days: it is a local environment and what you look at is the last hour.
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    restart: unless-stopped
+
+  # The panels. Datasources provisioned from files: a Grafana that must be
+  # configured by hand after every 'down -v' is used by nobody.
+  grafana:
+    image: grafana/grafana-oss:11.5.1
+    container_name: reservations-grafana
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      # Administrator user. The credential comes from the environment, like
+      # every other one in this file, with a development default: rotating it
+      # needs no commit and the value does not stay in the git history.
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USERNAME:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-reservations-local}
+      # Anonymous as Viewer IN ADDITION to the login, not instead of it.
+      #
+      # It used to have 'GF_AUTH_DISABLE_LOGIN_FORM: true', which removes the
+      # whole form: you got in to look and there was no way to log in to
+      # explore, change the range or save a copy of a panel. It was the worst
+      # of both worlds: neither closed nor usable.
+      #
+      # Anonymous access is kept because it is what makes 'up -d' and opening
+      # the browser show something without looking for a password, and it is
+      # defensible ONLY because the port is on loopback: a Grafana without a
+      # password reachable from the network is a console with read access to
+      # everything. In any real environment this sits behind the organization's
+      # SSO and anonymous access is turned off with GRAFANA_ANONYMOUS=false.
+      GF_AUTH_ANONYMOUS_ENABLED: ${GRAFANA_ANONYMOUS:-true}
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      # Without this, every new tab starts on the empty dashboard list.
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/10-request-path.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_USERS_DEFAULT_THEME: light
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      # The panels, versioned. Read-only on purpose: a provisioned dashboard is
+      # changed by editing its JSON and not from the UI, which is what allows
+      # reviewing the change in a diff.
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      # NO volume for the Grafana database, and it is a decision, not an
+      # oversight.
+      #
+      # `GF_SECURITY_ADMIN_PASSWORD` only applies when Grafana INITIALIZES its
+      # grafana.db. With a persistent volume, the admin user is created on the
+      # first startup with the password of that moment and changing the
+      # variable later does absolutely nothing: the new credential has no
+      # effect and the login fails without any message that explains why. It
+      # is a silent trap, and we pay for it here before someone else does.
+      #
+      # The volume did not buy much either: the datasources and the three
+      # dashboards are provisioned from files, so the only things lost were the
+      # UI preferences and the copies made with "Save as" (which are precisely
+      # the artifact that ages badly and that nobody reviews in a diff). The
+      # metrics history lives in the Prometheus volume and the logs history in
+      # the Loki volume: neither is touched.
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+    restart: unless-stopped
+
+  # Log index. With the schema's JSON, 'event' and 'level' are query labels
+  # and 'correlationId' is a record field (not a label, which would be one
+  # series per request).
+  loki:
+    image: grafana/loki:3.3.2
+    container_name: reservations-loki
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - ./docker/loki/loki.yml:/etc/loki/local-config.yaml:ro
+      - loki-data:/loki
+    command: -config.file=/etc/loki/local-config.yaml
+    restart: unless-stopped
+
+  # The one that reads the log file and pushes it to Loki.
+  #
+  # It goes here and NOT as a network appender inside the application: an
+  # appender that ships logs over TCP adds a new failure mode (what happens
+  # when the log backend does not answer) inside the process you are trying
+  # to observe. The application writes JSON to stdout, period.
+  #
+  #   LOG_FORMAT=json ./mvnw spring-boot:run > docker/logs/app.log
+  alloy:
+    image: grafana/alloy:v1.5.1
+    container_name: reservations-alloy
+    profiles: ["observability"]
+    volumes:
+      - ./docker/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      # The directory lives in the repository (with its .gitignore) and not in
+      # /tmp: a bind mount of a path that does not exist fails the container
+      # startup on Docker Desktop, and "fix it by creating a directory" is the
+      # kind of step that makes nobody start the stack a second time.
+      - ${RESERVATIONS_LOG_DIR:-./docker/logs}:/var/log/reservations:ro
+      - alloy-data:/var/lib/alloy/data
+    command:
+      - run
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    depends_on:
+      - loki
+    restart: unless-stopped
+
+  # Traces. The application exports only with TRACING_EXPORT_ENABLED=true,
+  # which is what allows the process to start without this container.
+  tempo:
+    image: grafana/tempo:2.7.0
+    container_name: reservations-tempo
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:3200:3200"
+    volumes:
+      - ./docker/tempo/tempo.yml:/etc/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    command: -config.file=/etc/tempo.yaml
+    restart: unless-stopped
+
+
+  # ------------------------------------------------------------------
+  # The reservations service, in a container. 'app' profile.
+  # ------------------------------------------------------------------
+  #
+  #   docker compose up -d                    same as always: only the
+  #                                           infrastructure. The IDE and
+  #                                           './mvnw spring-boot:run' keep
+  #                                           working exactly the same.
+  #
+  #   docker compose --profile app up -d --build    the whole system, with
+  #                                           the application inside.
+  #
+  # It is behind a profile and NOT on by default, on purpose. Without the
+  # profile, this service would take port 8080 on the machine and whoever runs
+  # the application from the IDE would hit a "port already in use" and an API
+  # that answers but is not the one they are editing (which is worse, because
+  # it looks like it works). With the profile, the two flows coexist and
+  # choosing one is explicit.
+  reservations-api:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: flight-reservations:0.0.1-SNAPSHOT
+    container_name: reservations-api
+    # Only the API. The management port 9090 is NOT published, same as in any
+    # other environment: it is reached from inside the compose network (the
+    # healthcheck below) and from 'docker compose exec'. Publishing it locally
+    # "to try things out" is how it ends up published in production.
+    ports:
+      - "8080:8080"
+    environment:
+      # --- Required -----------------------------------------------------
+      # 'postgres' is the service name, which is the DNS name on the compose
+      # network. 'localhost' from inside the container is the container.
+      DB_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-reservations}
+      DB_USERNAME: ${DB_USERNAME:-reservations}
+      DB_PASSWORD: ${DB_PASSWORD:-reservations}
+      # AES-256 key used to encrypt the passenger's document. Here it comes
+      # from the environment with the development default from .env.example;
+      # in any other environment the secrets manager sets it. If it changes
+      # between two startups, the documents already encrypted cannot be read.
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:?PII_ENCRYPTION_KEY is missing - copy .env.example to .env}
+
+      # --- Optional dependencies, which degrade -------------------------
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-reservations-local}
+      RABBIT_HOST: rabbitmq
+      RABBIT_PORT: "5672"
+      RABBIT_USERNAME: ${RABBIT_USERNAME:-reservations}
+      RABBIT_PASSWORD: ${RABBIT_PASSWORD:-reservations-local}
+      MESSAGING_ENABLED: "true"
+      MESSAGING_DECLARE_CONSUMER_TOPOLOGY: "true"
+      MESSAGING_CONSUMER_ENABLED: "true"
+
+      # City catalog: EMPTY on purpose, and not 'http://api-catalog:6070'.
+      #
+      # AirportCatalogProperties.usesSecureTransport() only accepts https://,
+      # http://localhost and http://127.0.0.1, because the API key travels in
+      # a header. From inside the compose network the catalog is
+      # 'http://api-catalog:6070', which is none of the three, and the
+      # application REFUSES TO START with an IllegalStateException, which is
+      # the rule doing exactly what it was asked to do.
+      #
+      # Empty falls back to the in-memory airport master: the application
+      # starts degraded, which is the behavior already decided for "no
+      # catalog". Whoever needs the real catalog against the container has two
+      # paths, and neither is this file: put TLS in front of the catalog, or
+      # extend the usesSecureTransport() allowlist to the private network
+      # names.
+      CATALOG_BASE_URL: ""
+
+      # --- Surface and observability -------------------------------------
+      APP_ENV: docker
+      MANAGEMENT_PORT: "9090"
+      # Without the 'local' or 'dev' profile, logback already writes JSON: it
+      # is the format of any environment other than your own machine, and here
+      # the destination is 'docker logs'.
+      API_DOCS_ENABLED: "true"
+      SWAGGER_UI_ENABLED: "true"
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      SECURITY_DEV_TOKENS: ${SECURITY_DEV_TOKENS:-true}
+      JWT_JWK_SET_URI: ${JWT_JWK_SET_URI:-}
+      JWT_ISSUER: ${JWT_ISSUER:-}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-}
+
+    # Only PostgreSQL is a startup condition, and it is a decision: Flyway
+    # migrates at startup and 'ddl-auto: validate' means the process does not
+    # come up without a schema. Redis and RabbitMQ use 'service_started' and
+    # not 'service_healthy' because the application starts without them
+    # (in-memory cache and events piled up in the outbox) and waiting for them
+    # would turn two dependencies that degrade into two that block.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_started
+
+    # The probe lives here and not in the Dockerfile: this file is the one
+    # that knows MANAGEMENT_PORT is 9090. 'wget' already ships in the Alpine
+    # base, so it adds neither a byte nor a CVE to the image.
+    #
+    # readiness and not plain 'health': the question is "do I send it
+    # traffic?". A start_period of 60 s covers JVM startup plus the Flyway
+    # migrations; without it, a normal startup reads as a failure.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/actuator/health/readiness"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
+
+    # 35 s and not the default 10 s of 'docker stop'. The application has
+    # 'server.shutdown: graceful' with 'timeout-per-shutdown-phase: 25s': with
+    # the default, Docker sends SIGKILL at 10 s, halfway through the drain,
+    # and in-flight requests are cut. Graceful shutdown is configured and
+    # simply does not happen. 25 s of draining + margin for the JVM to close
+    # the pool and the context.
+    stop_grace_period: 35s
+
+    # The application filesystem is read-only. Nothing in the runtime writes
+    # to /app: the jar comes extracted and the migrations are applied by
+    # Flyway against the database, not against the disk.
+    #
+    # The justified exception is /tmp, which the JVM does need: Tomcat's work
+    # directory for multipart and the JIT temporary files. It is a tmpfs (in
+    # RAM, and it goes away with the container) with 'noexec' and 'nosuid',
+    # which is what keeps a file written there from being executed.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+
+    # No Linux capabilities. The process listens on 8080 and 9090, which are
+    # above 1024 and do not need NET_BIND_SERVICE. 'no-new-privileges' closes
+    # the path of escalating with a setuid binary.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # Explicit limits, with the numbers of a typical free tier. They are not
+    # there to "limit" but so that the local environment looks like production
+    # in the only thing that matters here: the JVM reads the cgroup limit and
+    # sizes the heap with -XX:MaxRAMPercentage=75 over THIS number, not over
+    # the RAM of the development machine. Without this, the application starts
+    # locally with gigabytes of heap and the first OOM shows up only after
+    # deployment.
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
+  # The four of the 'observability' profile. With a volume rather than
+  # without one because losing the metrics history on every restart makes it
+  # useless to look at a window longer than five minutes, which is when this
+  # starts being useful.
+  prometheus-data:
+  loki-data:
+  tempo-data:
+  alloy-data:

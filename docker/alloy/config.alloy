@@ -1,0 +1,68 @@
+// Logs reach Loki through a FILE, not through a network appender inside the
+// application.
+//
+// The reason is not convenience: an appender that ships logs over TCP adds a
+// new failure mode (what happens when the log backend does not answer) INSIDE
+// the process you are trying to observe. The application writes JSON to
+// stdout, period; whoever collects it is the environment's problem. Locally
+// this does it; in a real deployment, the node agent.
+//
+// Usage:
+//   LOG_FORMAT=json ./mvnw spring-boot:run > docker/logs/app.log
+//   docker compose --profile observability up -d
+
+local.file_match "reservations" {
+  path_targets = [{
+    __path__ = "/var/log/reservations/*.log",
+    job      = "flight-reservations",
+  }]
+  sync_period = "5s"
+}
+
+loki.source.file "reservations" {
+  targets    = local.file_match.reservations.targets
+  forward_to = [loki.process.reservations.receiver]
+}
+
+loki.process "reservations" {
+  // The schema of §1 is JSON, so the fields you investigate on are extracted
+  // directly instead of with a regular expression per message format, which
+  // is exactly what the text log forced you to write.
+  stage.json {
+    expressions = {
+      level         = "level",
+      event         = "event",
+      correlationId = "correlationId",
+      traceId       = "traceId",
+      service       = "service",
+      env           = "env",
+      timestamp     = "\"@timestamp\"",
+    }
+  }
+
+  stage.timestamp {
+    source = "timestamp"
+    format = "RFC3339"
+  }
+
+  // LABELS: only bounded-cardinality ones. `correlationId` and `traceId` are
+  // NOT labels (they would be one series per request, which is the fastest
+  // way to bring down a Loki) and stay as record fields, searchable with
+  // | json | correlationId = "...".
+  stage.labels {
+    values = {
+      level   = "",
+      event   = "",
+      service = "",
+      env     = "",
+    }
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

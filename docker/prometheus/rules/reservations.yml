@@ -1,0 +1,266 @@
+# The alerts, versioned together with the code.
+#
+# The criterion for an alert to exist is that TWO questions can be answered:
+# what is broken for the user, and what does whoever receives it do. If either
+# answer is "we need to investigate", it is not an alert: it is a panel, and
+# it goes to Grafana.
+#
+# Two severities. 'P1' wakes someone up, at any hour. 'P2' opens a ticket that
+# is looked at during working hours. The 'action' annotation is not
+# decorative: it is what makes the difference between a useful page and one
+# that people start to ignore.
+#
+# They are tested locally without Alertmanager, in the Prometheus Alerts tab:
+#   docker compose --profile observability up -d
+#   docker compose exec prometheus promtool check rules /etc/prometheus/rules/reservations.yml
+#
+# Who gets paged is a decision of the environment and not of the repository,
+# so there is no fifth container for that.
+groups:
+  - name: reservations-recording
+    interval: 1m
+    rules:
+      # Yesterday's baseline for alert 6.
+      #
+      # Without this rule, "20 times the previous day's baseline" cannot be
+      # written: PromQL has no operator that compares a series with itself
+      # shifted, and the comparison has to rely on a recorded series. It is
+      # finding 21 of the audit: the alert was written in the design and could
+      # not be expressed.
+      - record: reservations:auth_failures:rate10m
+        expr: sum(rate(reservations_security_auth_failures_total{reason="invalid_token"}[10m]))
+
+  - name: reservations-alerts
+    rules:
+      # ------------------------------------------------------------------
+      # 1 — The catalog integration is broken
+      # ------------------------------------------------------------------
+      - alert: CatalogIntegrationBroken
+        expr: rate(reservations_catalog_errors_total{kind="integration"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "The city catalog integration is broken"
+          # Corrected against the code: the design said 502 and
+          # ReservationExceptionHandler returns 500 with AIRPORT_CATALOG_ERROR
+          # (finding 20). Whoever got the page would look for 502 on the
+          # dashboard and would not find any.
+          impact: >-
+            No POST or PUT can complete: it is the only catalog failure that
+            has NO fallback. It comes out as a 500 with code=AIRPORT_CATALOG_ERROR.
+          action: >-
+            Check the catalog credential and contract. It is a provider change
+            or an expired credential: it does not fix itself and no retry
+            makes it better. The logs with event=catalog.call and
+            integration.kind=credential say which status it rejects with.
+
+      # ------------------------------------------------------------------
+      # 2 — Writes are failing
+      # ------------------------------------------------------------------
+      - alert: WritesFailing
+        # AIRPORT_CATALOG_ERROR stays OUT of the numerator. Without this
+        # exclusion, an expired catalog credential fires this alert and alert 1
+        # at the same time, for the same cause, which is the fastest way for
+        # people to start ignoring the second one (finding 20).
+        expr: |
+          (
+            sum(rate(reservations_operations_total{operation=~"create|modify|confirm|cancel",outcome="error"}[10m]))
+            /
+            clamp_min(sum(rate(reservations_operations_total{operation=~"create|modify|confirm|cancel"}[10m])), 0.001)
+          ) > 0.02
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "More than 2 % of writes end in error"
+          impact: >-
+            More than 1 in 50 attempts to book, modify or cancel ends in an
+            error. The user sees a form that fails and retries, multiplying the
+            load.
+          action: >-
+            Look at reservations_operations_total by outcome to separate the
+            database (unavailable), the catalog (unavailable/degraded) and our
+            own defect (error). If it is the database, look at
+            hikaricp_connections_pending.
+
+      # ------------------------------------------------------------------
+      # 3 — The POST went over budget
+      # ------------------------------------------------------------------
+      - alert: CreateReservationSlow
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(http_server_requests_seconds_bucket{uri="/v1/reservations",method="POST"}[10m]))
+          ) > 4
+        for: 15m
+        labels:
+          severity: P1
+        annotations:
+          summary: "The p95 of POST /v1/reservations went over 4 s"
+          impact: >-
+            Creating a reservation takes longer than the design ceiling for 1
+            in 20 users. At that point people abandon the form or submit it
+            twice.
+          action: >-
+            Compare with reservations_catalog_call_seconds and
+            reservations_catalog_fanout_seconds. If the catalog is slow, lower
+            the itinerary budget to fall back to stale data sooner; if not, it
+            is the database.
+          # There is no equivalent alert for the PUT, and the omission is
+          # deliberate: the target is 4.5 s and the worst case measured today
+          # is 7.1 s. An alert against a ceiling the system does not meet yet
+          # fires all the time, and an alert that fires all the time stops
+          # being read. The 4.5 s bucket of the histogram is what will make it
+          # possible to verify the cut the day it is made.
+
+      # ------------------------------------------------------------------
+      # 4 — Notifications are not going out
+      # ------------------------------------------------------------------
+      - alert: OutboxLagging
+        # '>= 0' in the second condition is not redundant: the gauge returns -1
+        # when the database does not answer, and without this guard a -1 would
+        # never fire but could not be told apart from a healthy system either.
+        # Alert 8 is the one that covers that case.
+        # `_seconds` is not decorative: Micrometer adds the suffix of its base
+        # unit to the series, and the gauge is declared with
+        # `baseUnit("seconds")`. A rule written against plain
+        # `reservations_outbox_lag` matches no series and NEVER FIRES, which
+        # is the same class of silent failure as finding 17, through another
+        # door. It was verified against the real output of
+        # /actuator/prometheus.
+        expr: reservations_outbox_lag_seconds >= 0 and reservations_outbox_lag_seconds > 300
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "The outbox is more than 5 minutes behind"
+          impact: >-
+            A passenger booked and has not received their notification for more
+            than five minutes. The reservation exists and is correct: what is
+            missing is that the user finds out.
+          action: >-
+            Look at the state of the broker circuit and
+            reservations_outbox_dispatch_skipped_total. If the broker is down,
+            there is nothing to do but confirm it: the outbox drains on its own
+            when it comes back. If the broker is healthy and the lag still
+            grows, the relay is stuck.
+
+      # ------------------------------------------------------------------
+      # 5 — There are dead notifications
+      # ------------------------------------------------------------------
+      - alert: DeadNotifications
+        expr: reservations_outbox_dead > 0 or reservations_messaging_dlq_depth > 0
+        for: 30m
+        labels:
+          severity: P2
+        annotations:
+          summary: "There are messages in one of the two dead letters"
+          impact: >-
+            One or more passengers will NEVER receive their notification
+            without manual intervention. There is no pending retry: the message
+            used up its budget.
+          action: >-
+            Inspect with /actuator/outbox and /actuator/messaging-dlq,
+            understand why it died and requeue it. It is the other side of
+            those two endpoints, which exist for this.
+
+      # ------------------------------------------------------------------
+      # 6 — Credential pressure
+      # ------------------------------------------------------------------
+      - alert: CredentialPressure
+        # Two conditions, and both can be evaluated from day one. The absolute
+        # threshold is the floor (below 5/s nothing is worth looking at) and
+        # the comparison against yesterday's baseline uses the recording rule
+        # above, which is what the design took for granted and did not define
+        # (finding 21).
+        expr: |
+          reservations:auth_failures:rate10m > 5
+          and
+          reservations:auth_failures:rate10m
+            > 20 * clamp_min(reservations:auth_failures:rate10m offset 1d, 0.01)
+        for: 15m
+        labels:
+          severity: P2
+        annotations:
+          summary: "Rate of invalid tokens far above normal"
+          impact: >-
+            Nothing yet. It is the alert that arrives BEFORE something breaks:
+            someone is trying tokens against the API.
+          action: >-
+            Find the clientIp of the records with event=auth.failed and
+            reason=invalid_token, block at the edge or lower the rate limiter
+            quota. If event=auth.denied shows up with valid tokens, escalate to
+            P1.
+
+      # ------------------------------------------------------------------
+      # 7 — The process runs with development secrets
+      # ------------------------------------------------------------------
+      - alert: DevelopmentSecretsInUse
+        # It did not exist in the design. It is half of finding 19: the startup
+        # WARN exists, the gauge does too now, and this is what makes someone
+        # find out. Locally it is expected, so the rule excludes env=local
+        # instead of being turned off.
+        expr: |
+          (reservations_security_pii_dev_key{env!="local"} == 1)
+          or (reservations_security_jwt_dev_tokens{env!="local"} == 1)
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "A non-local environment is using development secrets"
+          impact: >-
+            If it is the PII key, the passengers' documents are encrypted with
+            a key published in the repository: it is the same as having them
+            in plain text. If it is the tokens, anyone who knows the
+            development secret can issue a valid credential.
+          action: >-
+            Set PII_ENCRYPTION_KEY and/or
+            reservations.security.jwt.jwk-set-uri + dev-tokens=false, and
+            RE-encrypt the documents already stored with the new key.
+
+      # ------------------------------------------------------------------
+      # 8 — The real publisher is not wired in
+      # ------------------------------------------------------------------
+      - alert: MessagingPublisherDisabled
+        # The other half of finding 19, and the most perfect silent loss in
+        # the system: with the fake publisher, the outbox DRAINS and marks
+        # everything as dispatched. reservations_outbox_lag stays at 0, alert 4
+        # never fires, and no passenger receives anything. The signal was
+        # already published and nobody was looking at it.
+        expr: reservations_messaging_enabled{env!="local"} == 0
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "Messaging is off outside local: notifications are being discarded"
+          impact: >-
+            Events are marked as dispatched without being published anywhere.
+            NO notification arrives, and no other alert notices because the
+            outbox drains normally.
+          action: >-
+            Set reservations.messaging.enabled=true and restart. The events
+            already marked as dispatched are NOT recovered on their own: they
+            must be requeued from the outbox_message table.
+
+      # ------------------------------------------------------------------
+      # 9 — The outbox metrics are blind
+      # ------------------------------------------------------------------
+      - alert: OutboxMetricsBlind
+        # A blind metric is an incident in itself. While this counter grows,
+        # the outbox gauges return -1 and alerts 4 and 5 cannot fire: you need
+        # to know it explicitly and not infer it from a gauge that does not
+        # move.
+        expr: rate(reservations_outbox_metrics_errors_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: P2
+        annotations:
+          summary: "The outbox state cannot be read: its alerts are blind"
+          impact: >-
+            Alerts 4 (lag) and 5 (dead letters) cannot fire. If notifications
+            stop going out now, nobody will find out.
+          action: >-
+            Look at the records with event=outbox.metrics_unreadable. It is
+            almost always the database: compare with /actuator/health and with
+            hikaricp_connections_pending.

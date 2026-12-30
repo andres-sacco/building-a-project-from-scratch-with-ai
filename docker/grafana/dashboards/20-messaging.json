@@ -1,0 +1,261 @@
+{
+  "uid": "reservations-messaging",
+  "title": "Reservations — outbox and consumer",
+  "description": "The asynchronous path: from the business fact to the notification. The top row is the three ways this system can lose notifications, and all three have an alert: the fake publisher wired in (8), the lag that does not go down (4) and the dead messages (5). The fourth way (the gauges lying) is alert 9.",
+  "tags": ["reservations", "messaging", "outbox"],
+  "timezone": "browser",
+  "editable": true,
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": { "from": "now-3h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "env",
+        "label": "Environment",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(reservations_outbox_pending, env)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    { "type": "row", "title": "The four ways to lose a notification", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "collapsed": false },
+
+    {
+      "type": "stat",
+      "title": "Is the real publisher wired in?",
+      "description": "Alert 8 (P1) outside local. It is the most perfect silent loss in the system: with the fake publisher the outbox DRAINS and marks everything as dispatched, so the lag stays at zero, alert 4 never fires, and no passenger receives anything.",
+      "gridPos": { "h": 5, "w": 5, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "max(reservations_messaging_enabled{env=~\"$env\"})", "legendFormat": "messaging" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": {
+              "1": { "text": "yes, publishing", "color": "green", "index": 0 },
+              "0": { "text": "NO — discarded", "color": "red", "index": 1 }
+            } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "text", "value": null }] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "none", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Outbox lag",
+      "description": "The number that matters: how long a notification takes from the moment the fact happened. Alert 4 (P1) at 300 s.",
+      "gridPos": { "h": 5, "w": 5, "x": 5, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "max(reservations_outbox_lag_seconds{env=~\"$env\"})", "legendFormat": "lag" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "mappings": [{ "type": "value", "options": { "-1": { "text": "no data", "color": "purple", "index": 0 } } }],
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "orange", "value": 60 },
+            { "color": "red", "value": 300 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Dead letters",
+      "description": "The two are measured separately on purpose: one says \"we could not publish\" and the other \"they could not process\". They are solved in different places and by different people. Alert 5 (P2).",
+      "gridPos": { "h": 5, "w": 5, "x": 10, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "max(reservations_outbox_dead{env=~\"$env\"})", "legendFormat": "producer" },
+        { "refId": "B", "expr": "max(reservations_messaging_dlq_depth{env=~\"$env\"})", "legendFormat": "consumer" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [{ "type": "value", "options": { "-1": { "text": "no data", "color": "purple", "index": 0 } } }],
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "red", "value": 1 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "none", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Are the gauges telling the truth?",
+      "description": "Alert 9 (P2). While this counter grows, the gauges in this row return −1 and alerts 4 and 5 are BLIND. A blind metric is an incident in itself: you need to know it explicitly, not infer it from a number that does not move.",
+      "gridPos": { "h": 5, "w": 5, "x": 15, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(reservations_outbox_metrics_errors_total{env=~\"$env\"}[10m])) * 600",
+          "legendFormat": "failed reads"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 1,
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "red", "value": 0.001 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Pending",
+      "description": "How many facts are waiting to go out. No alert of its own: what matters to the user is HOW LONG the oldest one has been waiting, not how many there are.",
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "max(reservations_outbox_pending{env=~\"$env\"})", "legendFormat": "pending" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [{ "type": "value", "options": { "-1": { "text": "no data", "color": "purple", "index": 0 } } }]
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "area", "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    { "type": "row", "title": "The relay", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 }, "collapsed": false },
+
+    {
+      "type": "timeseries",
+      "title": "Relay throughput",
+      "description": "Enqueued versus dispatched. If the two lines drift apart in a sustained way, the relay cannot keep up or the destination is not accepting.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(reservations_outbox_enqueued_total{env=~\"$env\"}[5m])) * 60", "legendFormat": "enqueued" },
+        { "refId": "B", "expr": "sum(rate(reservations_outbox_dispatched_total{env=~\"$env\"}[5m])) * 60", "legendFormat": "dispatched" },
+        { "refId": "C", "expr": "sum by (failure) (rate(reservations_outbox_failed_total{env=~\"$env\"}[5m])) * 60", "legendFormat": "failed · {{failure}}" },
+        { "refId": "D", "expr": "sum(rate(reservations_outbox_deferred_total{env=~\"$env\"}[5m])) * 60", "legendFormat": "deferred" }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 10, "showPoints": "never" } },
+        "overrides": [
+          { "matcher": { "id": "byRegexp", "options": "failed.*permanent" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["mean", "max"] } }
+    },
+
+    {
+      "type": "timeseries",
+      "title": "Does the cycle fit in its interval?",
+      "description": "The relay interval is 5 s. If the p95 of the cycle gets close to that line, lower the batch-size BEFORE two cycles overlap: otherwise the symptom shows up as lag and the cause cannot be told apart from a slow broker.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(reservations_outbox_dispatch_duration_seconds_max{env=~\"$env\"})",
+          "legendFormat": "worst cycle"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(reservations_outbox_dispatch_duration_seconds_sum{env=~\"$env\"}[5m])) / clamp_min(sum(rate(reservations_outbox_dispatch_duration_seconds_count{env=~\"$env\"}[5m])), 0.001)",
+          "legendFormat": "average cycle"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(reservations_outbox_dispatch_skipped_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "ticks skipped by circuit"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "fillOpacity": 0, "showPoints": "never" },
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "red", "value": 5 }
+          ] }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "ticks skipped by circuit" }, "properties": [{ "id": "unit", "value": "short" }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["mean", "max"] } }
+    },
+
+    { "type": "row", "title": "The consumer", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 }, "collapsed": false },
+
+    {
+      "type": "timeseries",
+      "title": "Consumption outcome",
+      "description": "The type is bounded to the known vocabulary plus an 'other' sentinel: the label used to be chosen by the publisher, and 200 messages with a random type were 200 series in Prometheus.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (rate(reservations_messaging_consumed_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "{{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 30, "stacking": { "mode": "normal" }, "showPoints": "never" } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "applied" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "duplicate" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["sum"] } }
+    },
+
+    {
+      "type": "timeseries",
+      "title": "Consumer anomalies",
+      "description": "Out-of-order messages are applied anyway and recorded: discarding them would mean losing a notification silently. What retrying does not fix goes to the dead letter.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (type) (rate(reservations_messaging_out_of_order_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "out of order · {{type}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (type) (rate(reservations_messaging_dead_lettered_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "to dead letter · {{type}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 20, "showPoints": "auto" } },
+        "overrides": [
+          { "matcher": { "id": "byRegexp", "options": "a dead letter.*" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["sum"] } }
+    }
+  ]
+}

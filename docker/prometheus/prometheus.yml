@@ -1,0 +1,36 @@
+# Local Prometheus. Only for the 'observability' profile of the compose file.
+#
+#   docker compose --profile observability up -d
+#   http://127.0.0.1:9091
+#
+# It scrapes the application's MANAGEMENT port (9090), not the API port
+# (8080). It is the same decision application.yml already justifies for the
+# 'prometheus' endpoint: what is opened is reading metrics, not the API
+# surface, and the management port is still not published outside. What
+# changes is that a container on the local network can now reach it.
+global:
+  # 15 s. With ~2,800 series per instance that is ~16 MB/day of samples before
+  # compression: negligible next to the logs.
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    env: local
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  - job_name: reservations
+    metrics_path: /actuator/prometheus
+    # 'host.docker.internal' + 'extra_hosts: host-gateway' in the compose file.
+    #
+    # It is the detail that makes this work on Linux and not only on Docker
+    # Desktop: the application runs OUTSIDE Docker ('mvn spring-boot:run') and
+    # from inside a container 'localhost' is the container itself.
+    #
+    # If the application runs in a container, this target becomes the service
+    # name and extra_hosts is no longer needed.
+    static_configs:
+      - targets: ["host.docker.internal:9090"]
+        labels:
+          application: flight-reservations

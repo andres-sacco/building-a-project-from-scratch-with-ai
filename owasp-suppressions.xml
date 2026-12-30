@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OWASP Dependency-Check false positives, in writing.
+
+  This file exists empty on purpose. The alternative to having it is that, the
+  day the scanner flags a false positive, the quickest way out is lowering
+  'failBuildOnCVSS' or removing the pipeline step: two one-line changes that
+  turn off the whole gate to solve a single case. With this file in place,
+  that way out is already built and it is the cheap one.
+
+  WHEN TO SUPPRESS
+  Only when the vulnerability does NOT apply, and the reason is written down.
+  The two legitimate and frequent cases:
+
+    · Wrong identification. Dependency-Check guesses the coordinates of a jar
+      from its name and metadata, and sometimes assigns it the CPE of another
+      product with a similar name. The CVE is real; the jar is not that one.
+
+    · The vulnerable path is not exercised. You must be able to say which path
+      it is and why this service does not take it. If you cannot say it, it is
+      not suppressed.
+
+  What is NOT a reason: "there is no fixed version yet", "it is only for
+  development" (test-scope ones are already outside the scan), or "it has been
+  breaking the build for three weeks".
+
+  EVERY ENTRY CARRIES A DATE. A suppression without a date is permanent in
+  practice: there is no way to know whether it is still true. With a date, the
+  periodic review has a place to start.
+
+  Format:
+
+    <suppress until="2026-12-31Z">
+      <notes><![CDATA[
+        2026-09-25 — who suppresses it.
+        Why it does not apply, with the concrete detail.
+      ]]></notes>
+      <packageUrl regex="true">^pkg:maven/com\.example/artifact@.*$</packageUrl>
+      <cve>CVE-0000-00000</cve>
+    </suppress>
+
+  The 'until' attribute makes the suppression EXPIRE: after that date the
+  finding shows up again and has to be justified again. It is the difference
+  between suppressing and forgetting.
+
+  Format documentation:
+  https://jeremylong.github.io/DependencyCheck/general/suppression.html
+-->
+<suppressions xmlns="https://jeremylong.github.io/DependencyCheck/dependency-suppression.1.3.xsd">
+</suppressions>

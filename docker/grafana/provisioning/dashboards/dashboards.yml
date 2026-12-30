@@ -1,0 +1,26 @@
+# Where the panels come from.
+#
+# They are loaded from versioned files in docker/grafana/dashboards/, which the
+# compose file mounts read-only. The alternative (building them by hand in the
+# UI) means they are lost with the first 'down -v' and nobody can review a
+# change in a diff.
+#
+# 'allowUiUpdates: false' is consistent with that read-only mount: a
+# provisioned dashboard CANNOT be overwritten from the UI. You can tweak it to
+# look around, and to keep a change there are two honest paths: "Save as" a
+# copy of your own, or edit the JSON in the repository. With 'true' the save
+# button would exist and would fail against the read-only volume, which is
+# worse.
+apiVersion: 1
+
+providers:
+  - name: reservations
+    orgId: 1
+    folder: Reservations
+    type: file
+    disableDeletion: false
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

@@ -1,0 +1,52 @@
+# Datasources provisioned from files.
+#
+# A Grafana that must be configured by hand after every 'docker compose
+# down -v' is used by nobody: it is opened once, it looks empty, and the next
+# time it is not opened. This makes 'up -d' leave all three plugged in.
+#
+# All three carry a FIXED 'uid', and that is not cosmetic: the dashboards in
+# docker/grafana/dashboards/ reference the datasource by uid. Without an
+# explicit uid, Grafana generates a random one on each installation and the
+# panels end up pointing to a datasource that does not exist, which is the
+# most common way for a versioned dashboard to open empty on someone else's
+# machine.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 15s
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      # The bridge from §5.4 of the design: the correlationId of the complaint
+      # leads to the log, and the log's traceId field jumps to the trace in
+      # Tempo. It is what makes the two identifiers coexist instead of compete.
+      derivedFields:
+        - name: TraceID
+          matcherType: label
+          matcherRegex: traceId
+          url: "${__value.raw}"
+          datasourceUid: tempo
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    jsonData:
+      # The jump back: from a span to the log lines of that same request.
+      tracesToLogsV2:
+        datasourceUid: loki
+        filterByTraceID: true
+        spanStartTimeShift: -5m
+        spanEndTimeShift: 5m

@@ -1,0 +1,125 @@
+# =============================================================================
+# Build context
+# =============================================================================
+# Nothing listed here is sent to the Docker daemon. It matters for two
+# different reasons, and they should not be confused:
+#
+#   SIZE      a large context is transferred in full on every build, before
+#             the first instruction runs. With target/ inside it is
+#             ~500 MB per build.
+#
+#   SECURITY  whatever enters the context can end up in a layer. A layer is
+#             public to anyone who has the image ('docker history',
+#             'docker save'), and deleting it in a later RUN does NOT remove
+#             it: it stays in the layer where it was.
+#
+# Everything is excluded by default and included by hand, which is the safe
+# order: the opposite lets any new file enter the context without anyone
+# deciding it.
+
+# --- SECURITY: credentials ---------------------------------------------------
+# The real .env, with the database password, the broker password, the catalog
+# API key and the AES key that encrypts personal data. It is the most
+# dangerous file in the repository and the one application.yml reads on its
+# own ('spring.config.import: optional:file:./.env[.properties]'): if it
+# entered the context and someone copied it to the WORKDIR, the image would
+# start with the development machine's credentials baked in and working.
+.env
+.env.*
+# The .example may enter: it holds variable names and toy values.
+# It is not copied anyway (the image does not need it), but it is not a risk.
+!.env.example
+
+# Local cryptographic material. Same criterion: if it exists, it stays out.
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+*.crt
+secrets/
+**/id_rsa*
+.npmrc
+.netrc
+
+# Maven configuration with credentials for private repositories.
+# The build uses the public repository and the versioned wrapper: it does not
+# need any settings.xml, and whatever exists on the machine must not affect it.
+.m2/
+settings.xml
+**/settings-security.xml
+
+# --- SECURITY: repository history --------------------------------------------
+# .git is not only size (~50 MB here): it holds the WHOLE history. A secret
+# that was committed and removed in the next commit is still in the git
+# objects, and a .git inside an image is that secret handed over.
+# It also breaks reproducibility: the git index changes with every local
+# operation and would invalidate the cache without a single line of code
+# changing.
+.git/
+.gitignore
+.gitattributes
+.github/
+
+# --- SIZE: build artifacts -----------------------------------------------------
+# ~500 MB, and they also contaminate: the jar that stage 1 compiles must come
+# from the source code in the context, not from a target/ left over from an
+# earlier run on someone's machine. Excluding it is what makes two builds of
+# the same commit produce the same result.
+target/
+build/
+out/
+bin/
+*.jar
+*.war
+
+# --- SIZE: development environments --------------------------------------------
+# They add nothing to the build and change all the time, so besides their
+# size they invalidate the context cache for no reason.
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.eclipse/
+.settings/
+.classpath
+.project
+.metadata/
+.sts4-cache/
+.history/
+.shelf/
+
+# --- SIZE: documentation and non-executable content ----------------------------
+# Neither the JVM nor the compiler reads docs/ or the README. In this
+# repository the README alone is ~53 KB and docs/ quite a bit more.
+docs/
+README.md
+LICENSE
+*.md
+
+# --- SIZE: local infrastructure ------------------------------------------------
+# The compose file and its configurations describe how to start the
+# development environment AROUND this image. Inside it they are useless, and
+# docker/logs/ can hold megabytes of logs from old runs.
+compose.yaml
+compose.*.yaml
+docker-compose*.yml
+docker/
+Dockerfile
+.dockerignore
+
+# --- Operating system noise and leftovers from earlier runs --------------------
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+hs_err_pid*
+replay_pid*
+.sdkmanrc
+
+# The wrapper, if the jar is ever versioned instead of the script.
+!.mvn/wrapper/maven-wrapper.jar

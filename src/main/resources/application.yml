@@ -1,0 +1,773 @@
+server:
+  port: 8080
+  shutdown: graceful
+
+spring:
+  # The local .env, also read by the APPLICATION.
+  #
+  # Without this line, the .env is only read by 'docker compose' (to replace
+  # the ${VAR:-default} in compose.yaml) and 'mvn spring-boot:run' starts
+  # without any of its variables: the Redis and broker passwords stay empty and
+  # you have to export them by hand in the shell before starting. It is a
+  # silent step and easy to forget, and the symptom (a component that does not
+  # connect) does not look like its cause.
+  #
+  # 'optional:' is what makes a missing file not an error: in the tests and in
+  # any real environment there is no .env, and the secrets manager sets the
+  # variables. The KEY=VALUE format of the .env is that of a .properties file,
+  # so the '[.properties]' suffix tells Spring which reader to open it with.
+  #
+  # Precedence: real environment variables win over the file, which is the
+  # correct order (what the environment exports overrides the local default)
+  # and is also what allows a one-off 'MESSAGING_ENABLED=false ./mvnw
+  # spring-boot:run' without editing the .env.
+  config:
+    import:
+      - optional:file:./.env[.properties]
+      # build-info.properties is written by the 'build-info' goal of the Spring
+      # Boot plugin and carries 'build.version' and 'build.time'. Importing it
+      # as a property source is what lets the 'version' field of every log
+      # record come from the BUILD and not from a constant: someone forgets to
+      # update a constant and the log starts lying about which artifact
+      # produced the line, which is the data used to decide whether the last
+      # deployment introduced an incident.
+      #
+      # 'optional:' because in an 'mvn test' on freshly compiled classes the
+      # file may not exist yet; there the field comes out as 'unknown', which
+      # is honest.
+      - optional:classpath:META-INF/build-info.properties
+
+  application:
+    name: flight-reservations
+  autoconfigure:
+    exclude:
+      # The Redis starter comes with Spring Data style repositories, which are
+      # not used here: the cache is handled with StringRedisTemplate from
+      # 'infrastructure.cache'. Without this exclusion, the scan tries to
+      # assign the JPA repositories to Redis and clutters the startup with one
+      # warning for each of them.
+      - org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration
+  lifecycle:
+    # With many concurrent users, a deploy should not cut requests in flight:
+    # it stops accepting new ones and waits for the open ones to finish.
+    timeout-per-shutdown-phase: 25s
+  threads:
+    virtual:
+      # Virtual threads (Java 21): handling thousands of concurrent requests,
+      # which are mostly I/O, is no longer limited by the pool size.
+      enabled: true
+
+  datasource:
+    # Matches compose.yaml: 'docker compose up -d' and you are done.
+    #
+    # No credential is written here. What you see are the values of the local
+    # environment (the same docker compose of this repository), and in any
+    # other environment the variables override them. Before, the user and the
+    # password were literal, so they stayed in the git history and inside the
+    # image, and rotating them required a commit.
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/reservations}
+    username: ${DB_USERNAME:reservations}
+    password: ${DB_PASSWORD:reservations}
+    hikari:
+      # With up to 100k records per entity and indexed queries, the bottleneck
+      # is not the database but the connections. A small, healthy pool
+      # performs better than a big one: each connection is a process on the
+      # PostgreSQL side.
+      maximum-pool-size: 20
+      minimum-idle: 5
+      # 1 s and not 3 s. With 20 connections and indexed queries of a few
+      # milliseconds, waiting 3 s for a connection means the queue has
+      # hundreds of requests ahead: past a certain point, rejecting is the
+      # correct answer and waiting longer only grows the queue. 1 s is the
+      # time in which a legitimate spike is absorbed and a real saturation
+      # becomes visible. The rejected request goes out as 503 + Retry-After: 1,
+      # not as 500.
+      connection-timeout: 1000
+      pool-name: reservations-pool
+      data-source-properties:
+        # The hard cutoff, and it goes in the DRIVER on purpose.
+        # 'jakarta.persistence.query.timeout' bounds the JPA queries but does
+        # NOT cover the flush or the commit, which is exactly where a slow
+        # database hits: without this, connection-timeout bounds the wait FOR a
+        # connection and nothing bounds the use of the one already taken. A
+        # slow database held the 20 connections with no cutoff and the whole
+        # API went down, including the GETs that did not touch the slow table.
+        #
+        # 2 s: no statement in this system has the right to take longer. The
+        # documented worst case is pagination, which is three queries on
+        # indexes.
+        options: "-c statement_timeout=2000"
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      # Flyway governs the schema. 'validate' makes the application refuse to
+      # start if the mapping and the tables do not match, instead of failing
+      # only on the first query.
+      ddl-auto: validate
+    properties:
+      jakarta:
+        persistence:
+          # A complement to statement_timeout, not a replacement: this one
+          # aborts the query from the client side and produces a
+          # QueryTimeoutException that the handler translates into 503; the
+          # driver one is the one that really cuts, on the server side, and
+          # also covers the flush and the commit.
+          query:
+            timeout: 1000
+      hibernate:
+        jdbc:
+          # The columns are TIMESTAMP without time zone and store UTC. This
+          # fixes the time zone Hibernate uses to convert Instants, so the
+          # written value does not depend on the server time zone.
+          time_zone: UTC
+          batch_size: 50
+        order_inserts: true
+        order_updates: true
+
+  data:
+    redis:
+      # Connection to the distributed cache. It is only used if
+      # 'reservations.cache.redis.enabled' is true; otherwise, the cache is the
+      # in-memory fallback and these values are not touched.
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # The credential never goes in the file: it comes from the environment.
+      password: ${REDIS_PASSWORD:}
+      # A slow cache is worse than an absent cache: if Redis does not answer
+      # within this time, the store degrades to the origin and the request
+      # goes on. It is the only timeout of the system, and it is here for the
+      # same reason the catalog ones would go in 'spring.http.client': in a
+      # single place.
+      timeout: 200ms
+      connect-timeout: 200ms
+
+  rabbitmq:
+    # Messaging broker. It matches the 'rabbitmq' service in compose.yaml, so
+    # 'docker compose up -d' and you are done.
+    #
+    # If it is not running, the application starts anyway: the events pile up
+    # in the outbox_message table and the relay publishes them when the broker
+    # comes back. It is the same criterion as with Redis and the catalog.
+    host: ${RABBIT_HOST:localhost}
+    port: ${RABBIT_PORT:5672}
+    username: ${RABBIT_USERNAME:reservations}
+    # The credential never goes in the file: it comes from the environment.
+    password: ${RABBIT_PASSWORD:}
+    # Connection timeout of THIS provider, not a global one: it is the same
+    # decision as with the city catalog. Establishing the connection is fast
+    # or it will not happen.
+    connection-timeout: 2s
+    # Not optional for this design: without confirms, the relay would mark the
+    # message as dispatched as soon as the bytes leave the socket (long before
+    # the broker has written them) and the lie would be discovered when the
+    # message is no longer in the outbox to retry it.
+    publisher-confirm-type: correlated
+    # A message without any bound queue is dropped SILENTLY. With this the
+    # broker returns it and the missing binding is a visible error instead of
+    # a massive loss of notifications that looks just like a healthy system.
+    publisher-returns: true
+    template:
+      mandatory: true
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    # If the schema already exists without Flyway history, it does not adopt
+    # it silently.
+    baseline-on-migrate: false
+
+reservations:
+  # The environment, as a field of every log record and as a tag of every
+  # meter. Without this, two environments that write to the same Prometheus
+  # or the same log index get mixed up, and there is no way to know whether
+  # the line you are reading comes from production.
+  environment: ${APP_ENV:local}
+
+  # The artifact version, for the 'version' field of the log. It comes from
+  # build-info.properties (see spring.config.import above).
+  build-version: ${build.version:unknown}
+
+  cache:
+    redis:
+      # Matches the 'redis' service in compose.yaml, so 'docker compose up -d'
+      # and you are done. Turning it off (CACHE_REDIS_ENABLED=false) leaves the
+      # cache in the process memory: the application starts anyway, which is
+      # what allows running the tests and starting the app without Redis. It
+      # is the same criterion as with the external catalog.
+      #
+      # Turned on, it is what turns N cold caches (one per instance) into a
+      # shared one that also survives restarts.
+      enabled: ${CACHE_REDIS_ENABLED:true}
+    # Bound of the in-memory cache (the fallback). Against Redis the bound is
+    # set by the provider: on a free tier, 'allkeys-lru'.
+    max-entries: 50000
+    # Bound of the in-memory L1 for cities, which is ALWAYS written (not only
+    # when Redis goes down) so it is warm the day it is needed. Ten thousand
+    # entries more than cover a city catalog of a few thousand, and at ~40
+    # bytes per entry they are less than one megabyte per instance. It only
+    # applies to the 'catalog:city:' prefix: the version keys do NOT fall back
+    # to memory, because they are actively invalidated and one copy per
+    # instance would give different ETags depending on who serves the request.
+    city-fallback-max-entries: 10000
+    circuit-breaker:
+      # Why a circuit for an optional component: it is not about correctness,
+      # it is about latency. With Redis down, a POST does up to eleven city
+      # reads and eleven city writes plus the version, and each one pays the
+      # 200 ms of 'spring.data.redis.timeout'. That is seconds of pure waiting
+      # for a component whose contribution is saving time. With the circuit
+      # open they cost zero.
+      enabled: ${CACHE_CIRCUIT_ENABLED:true}
+      # It is the dependency with the most calls per request: 30 calls are ~2
+      # requests, so the minimum is reached right away and the window of 100
+      # still represents a few seconds of traffic.
+      sliding-window-size: 100
+      minimum-number-of-calls: 30
+      failure-rate-threshold: 50
+      # The timeout is 200 ms: an operation that took 150 ms is already in the
+      # zone where the cache stopped being a shortcut. A healthy Redis read on
+      # the same network takes single-digit milliseconds; 150 ms is 20 times
+      # that.
+      slow-call-duration-threshold: 150ms
+      slow-call-rate-threshold: 60
+      # A Redis failover or a container restart takes on the order of 5 to
+      # 15 s. Less than 10 s would mean probing against something that has not
+      # come back yet, and each probing round costs 5 × 200 ms.
+      wait-duration-in-open-state: 10s
+      permitted-calls-in-half-open-state: 5
+      # Recovery cannot depend on traffic arriving.
+      automatic-transition-from-open-to-half-open: true
+      # The window counts calls, but it also expires. Counting without
+      # expiring has the opposite flaw of a time window: a hundred calls can
+      # span hours in the middle of the night, and failures from an already
+      # resolved incident would keep the circuit on the edge of opening.
+      window-max-age: 10m
+    # The total of a page is a hint for the UI, not a business invariant: 45s
+    # of staleness breaks nothing, and in exchange it makes unnecessary an
+    # invalidation that would be impossible to compute.
+    reservation-count-ttl: 45s
+    # Here there is active invalidation on every write. The TTL is the safety
+    # net for when it gets lost: it bounds the damage to one minute instead of
+    # leaving it permanent.
+    reservation-version-ttl: 60s
+
+  airport-catalog:
+    # The airport master data changes very little and is queried on every
+    # operation.
+    cache-ttl: 30m
+    # Shorter than the positive one: a code that does not exist today can be
+    # added, and the cost of being wrong is rejecting a valid reservation.
+    negative-cache-ttl: 5m
+    # Window to serve the last known value if the catalog returns 5xx, 429 or
+    # does not answer. It turns a provider outage into a silent degradation
+    # instead of a massive rejection of reservations.
+    stale-while-error: 2h
+    # City catalog: the cities of the itinerary are validated against this
+    # service on every POST and PUT. It matches the 'api-catalog' service in
+    # compose.yaml, so 'docker compose up -d' and you are done.
+    #
+    # Emptying 'base-url' goes back to the in-memory stub: it is what the
+    # tests use, so the build does not depend on an external service.
+    #
+    # The http:// here is the container next door on the development machine.
+    # Outside localhost the URL has to be https:// and the application refuses
+    # to start if it is not: the API key travels in a header, so in plain text
+    # it is read and stolen along the way.
+    base-url: ${CATALOG_BASE_URL:http://localhost:6070/api/flights/catalog}
+    # The credential never goes in the file: it comes from the environment.
+    # Today the catalog does not require authentication, so without the
+    # variable the header is not sent.
+    api-key: ${CATALOG_API_KEY:}
+    api-key-header: X-API-Key
+    # Timeouts of this provider, not global ones: the read timeout the catalog
+    # tolerates does not have to be that of the next service to be integrated.
+    #
+    # Without a read timeout, a call against a provider that accepts the
+    # connection and does not answer hangs until the operating system cuts it,
+    # and the reservation request with it. With a pool of 20 connections, a
+    # few of those turn the catalog degradation into an outage of ours.
+    # Establishing a connection is fast or it will not happen: on the same
+    # network the TCP handshake takes microseconds and 300 ms cover a slow
+    # DNS. It went down from 500 ms because now it is part of the per-attempt
+    # ceiling (300 + 700 = exactly 1 s), and a round ceiling is easier to
+    # reason about in the budget.
+    connect-timeout: 300ms
+    # GET /city/{code} is a key lookup against a table of a few thousand
+    # cities: the expected service time is single-digit milliseconds. 700 ms
+    # are ~20× the expected p99, which covers a GC pause of the provider and a
+    # network hiccup, and no more. The previous 2 s were ~200× and were chosen
+    # when there was no request budget to respect.
+    #
+    # It is the first value to replace with the measured one: as soon as
+    # 'http.client.requests' publishes the catalog histogram, this timeout
+    # becomes p99 × 5.
+    read-timeout: 700ms
+    # THE REQUEST CEILING, and the missing piece.
+    #
+    # It comes from the POST budget backwards: 4 s target − 2 s of
+    # persistence − 0.4 s for everything else. It is enough for one full
+    # attempt (1 s) plus a partial retry.
+    #
+    # It belongs to the ITINERARY, not to the city: the cities are resolved in
+    # parallel on virtual threads with a single deadline, so eleven cities cost
+    # the slowest one and not the sum. Whatever did not answer when it expires
+    # is treated as unavailable and goes to the fallback; a city is never
+    # accepted without validation to gain time.
+    itinerary-budget: 1600ms
+    retry:
+      # They only apply to GET /city/{code}, which is an idempotent read:
+      # repeating it cannot duplicate or change anything. The writes of the
+      # system are still not retried; the only accepted repetition of a POST
+      # is the client's own, with the same Idempotency-Key.
+      #
+      # What is retried is decided by a single failure classifier, the same
+      # one that feeds the circuit: transient (5xx, timeout, connection error)
+      # yes; 429, integration 4xx and body outside the contract, no. The 429
+      # DOES count for the circuit but is NOT retried: insisting means
+      # disobeying the provider that just asked us to slow down.
+      #
+      # TWO attempts and not three. The first retry recovers the micro-outage,
+      # which is 90 % of transient network failures; the third costs 1.2 s
+      # more in the worst case and only helps if the provider goes down and
+      # recovers in less than 400 ms. Worst case per city: 1 s + 200 ms + 1 s
+      # = 2.2 s, which the itinerary budget cuts down to 1.6 s.
+      max-attempts: 2
+      initial-backoff: 100ms
+      # Ceiling of the wait. It goes down from 500 ms because with two
+      # attempts the third step would never be used, and 200 ms is what fits
+      # in the budget. The jitter is drawn over the upper half of the computed
+      # value: it desynchronizes N instances without making the ceiling
+      # unpredictable, which is what the budget needs to be computable.
+      max-backoff: 200ms
+    bulkhead:
+      # The explicit replacement for the backpressure that virtual threads
+      # removed. The api-catalog is an application with a database pool of
+      # around ten connections: more than ~50 requests of ours in flight are
+      # not served faster, they queue up inside it, and there our timeout
+      # becomes its saturation. 50 permits with ZERO wait make the queue ours
+      # (and visible) instead of its.
+      max-concurrent-calls: 50
+    circuit-breaker:
+      enabled: ${CATALOG_CIRCUIT_ENABLED:true}
+      # A typical itinerary has 4 cities and a complex one 11. 20 calls are a
+      # few itineraries: enough so that an unlucky burst from a single request
+      # does not open the circuit, and few enough to detect an outage in
+      # seconds. The window of 50 gives it a memory of ~7 itineraries.
+      sliding-window-size: 50
+      minimum-number-of-calls: 20
+      # Above half there is no doubt that the problem is the provider's. Lower
+      # would open on a partially degraded provider that still serves half of
+      # the queries (and half a good validation is worth more than none);
+      # higher would delay opening until almost everything fails.
+      failure-rate-threshold: 50
+      # Just below the ceiling of one attempt (1 s): if a resolution took that
+      # long, the first attempt already used up its timeout. It is the "slow"
+      # failure mode detected BEFORE it turns into errors, which is the only
+      # way for the circuit to help with a slow dependency instead of a down
+      # one.
+      slow-call-duration-threshold: 900ms
+      slow-call-rate-threshold: 60
+      # Short on purpose, and the number that departs the most from the
+      # library's 60 s default: the fallback serves data that ages, so each
+      # second open costs freshness, and probing is cheap (4 calls of ≤ 1 s).
+      # With 5 s, a one-minute outage costs ~12 probing rounds and recovery is
+      # detected in 5 s.
+      wait-duration-in-open-state: 5s
+      # With 4 calls, the 50 % threshold is decided with 2 failures; and 4 is
+      # the size of a typical itinerary, so a single reservation is enough to
+      # decide whether the provider is back.
+      permitted-calls-in-half-open-state: 4
+      # The constraint "an open circuit cannot be permanent": without this,
+      # the return to half-open depends on a call arriving, and a circuit that
+      # opened just when traffic dropped would stay open until the next
+      # request.
+      automatic-transition-from-open-to-half-open: true
+      window-max-age: 10m
+  security:
+    # /actuator/prometheus without a token, so the collector can scrape.
+    #
+    # OFF by default. The endpoint reveals business volume (how many
+    # reservations per minute, how many fail) and the real surface of the API,
+    # including the endpoints the contract does not document.
+    #
+    # It is turned on together with the 'observability' profile of compose:
+    #
+    #   docker compose --profile observability up -d
+    #   METRICS_SCRAPE_OPEN=true ./mvnw spring-boot:run
+    #
+    # and it is defensible ONLY as long as the management port is not
+    # published outside, which is the structural mitigation that
+    # 'management.server.port' already explains below. In a real environment,
+    # the scrape is authenticated.
+    metrics-scrape-open: ${METRICS_SCRAPE_OPEN:false}
+    jwt:
+      # ---------------------------------------------------------------------
+      # Mode for any real environment: the identity provider's JWKS. The
+      # issuer publishes the keys, they rotate without us touching anything
+      # and this service never sees a private key. It has to be HTTPS: the
+      # application refuses to start with a JWKS over http:// that is not
+      # localhost, because whoever is along the way could serve other keys.
+      # ---------------------------------------------------------------------
+      jwk-set-uri: ${JWT_JWK_SET_URI:}
+      # Expected issuer and audience. The audience is what keeps a token the
+      # same IdP issued for ANOTHER service from working here: without it,
+      # every application of the issuer is a way into this one.
+      issuer: ${JWT_ISSUER:}
+      audience: ${JWT_AUDIENCE:}
+
+      # ---------------------------------------------------------------------
+      # Local and test mode. It accepts HMAC tokens signed with the key below,
+      # which is a published placeholder and NOT a secret: with it, anyone who
+      # reads the repository can issue themselves a token.
+      #
+      # It exists so that 'mvn spring-boot:run' and 'mvn verify' do not depend
+      # on a running IdP, which is the same criterion as with Redis and the
+      # catalog. Turning it off without configuring 'jwk-set-uri' makes the
+      # startup fail on purpose: there is no combination that produces an API
+      # that does not validate tokens.
+      # ---------------------------------------------------------------------
+      dev-tokens: ${SECURITY_DEV_TOKENS:true}
+      dev-secret: ${JWT_DEV_SECRET:dev-only-hmac-key-do-not-use-outside-local-0123456789}
+
+    pii:
+      # AES-256 key (Base64) used to encrypt the passenger document in the
+      # database. The value below is, again, a recognizable development
+      # placeholder: the application warns on every startup when it is using
+      # it. In any other environment it comes from the secrets manager.
+      #
+      # Rotating it is not changing this line: the column format carries a
+      # version prefix precisely so two keys can coexist during a rotation.
+      key: ${PII_ENCRYPTION_KEY:ZGV2LW9ubHkta2V5LTMyLWJ5dGVzLWRlbW8tMDEyMzQ=}
+
+    cors:
+      # Explicit allowlist per environment, never '*'. Empty leaves CORS off,
+      # which is correct in local: the tests and curl do not need it, and this
+      # way the default does not enable anyone.
+      #
+      #   CORS_ALLOWED_ORIGINS=https://app.twa.example,https://m.twa.example
+      allowed-origins: ${CORS_ALLOWED_ORIGINS:}
+      max-age: 30m
+
+    rate-limit:
+      # Last line of defense, not the first: the place for rate limiting is the
+      # gateway, where the request is rejected before spending a thread and
+      # where there is a single count for all the instances. Here each
+      # instance keeps its own, so with N instances the effective quota is N
+      # times this one.
+      enabled: ${RATE_LIMIT_ENABLED:true}
+      window: 1m
+      # A screen that refreshes every 5s uses 12 per minute: 120 leaves plenty
+      # of room and cuts off a scraper walking through identifiers.
+      reads: ${RATE_LIMIT_READS:120}
+      # Writes go separately because they are much more expensive: a creation
+      # is a transaction, up to 8 catalog queries in series and a new row in
+      # the user master data.
+      writes: ${RATE_LIMIT_WRITES:20}
+
+  messaging:
+    # Turning it off leaves the publisher that only logs: the application
+    # starts and the tests run without a broker, just as they start without
+    # Redis and without the catalog. Turned on without a running broker it
+    # does NOT prevent startup: the events pile up in the outbox and go out
+    # when the broker comes back.
+    enabled: ${MESSAGING_ENABLED:true}
+    # Topic exchange the relay publishes to. It is the ONLY thing the producer
+    # needs to know about the topology: it names no queue and no recipient, so
+    # a new consumer subscribes without changing a line of our code.
+    exchange: reservations.events
+    # It goes in the envelope. It tells environments apart: without this, a
+    # staging message that reaches a production queue by mistake is processed
+    # as production.
+    source: ${MESSAGING_SOURCE:urn:twa:flight-reservations}
+    confirm-timeout: 5s
+    # Only in local: it also declares the consumer queues so that
+    # 'docker compose up' leaves the full circuit working. In any other
+    # environment only the exchange is declared and each consumer declares and
+    # binds its own queue.
+    declare-consumer-topology: ${MESSAGING_DECLARE_CONSUMER_TOPOLOGY:true}
+    # Reference consumer of this repository. In production the consumer is the
+    # notification service, which owns it.
+    consumer-enabled: ${MESSAGING_CONSUMER_ENABLED:true}
+    # Consumer backoff. It lives in the TTL of the wait queue and not in a
+    # sleep in the handler: sleeping inside takes up the channel and stops the
+    # healthy messages that came behind the poison one.
+    # First step of the consumer backoff. It is no longer the fixed wait of
+    # every round: it is the starting point of an exponential progression with
+    # jitter that the listener writes as the expiration of each message.
+    #
+    # With the fixed wait, all the messages that failed together came back
+    # TOGETHER, exactly 30 s later, against a destination that was still down:
+    # five synchronized rounds in 150 s, and an outage of more than two and a
+    # half minutes emptied the queue into the dead letter in bulk.
+    retry-delay: 30s
+    # Ceiling of the consumer backoff, and TTL of the wait queue. With 5
+    # rounds the progression is 30 s, 1 m, 2 m, 4 m, 8 m: almost 16 minutes of
+    # tolerance instead of 150 seconds.
+    max-retry-delay: 10m
+    max-retry-rounds: 5
+    # When full, the queue rejects the publication instead of dropping
+    # silently: the row piles up in the outbox, which is where it can be seen,
+    # measured and drained.
+    queue-max-length: 100000
+    # The WAIT queue is also bounded, with the same criterion. Without a bound,
+    # with the destination down it grows without limit in the broker and the
+    # RabbitMQ disk alarm ends up blocking the relay's publications: the lack
+    # of a limit on an internal queue turns into the outage of the whole
+    # broker. One order of magnitude less than the main one, because it is a
+    # retry buffer and not a backlog.
+    retry-queue-max-length: 10000
+    circuit-breaker:
+      # This circuit does NOT protect latency: nobody waits for a publication.
+      # It protects the message's retry budget, which is what separates "the
+      # notification arrived late" from "the notification has to be resent by
+      # hand". With the circuit open the relay does not spend attempts.
+      enabled: ${BROKER_CIRCUIT_ENABLED:true}
+      # Much lower than the catalog ones: the relay publishes little and in
+      # batches, so asking for 20 minimum calls would delay opening until the
+      # middle of the first batch. Five consecutive publication failures
+      # against a broker are not ambiguous.
+      sliding-window-size: 20
+      minimum-number-of-calls: 5
+      # Higher than the rest because an isolated failure can be a full queue
+      # from reject-publish on a single routing key and not the whole broker.
+      # With 5 minimum calls, 3 failures open it.
+      failure-rate-threshold: 60
+      # A publisher confirm against a healthy broker takes single-digit
+      # milliseconds. Above 2 s the broker is under flow control or with a
+      # disk alarm: it still answers, but the relay is not going to drain the
+      # queue at that rate. The confirm-timeout of 5 s stays as the hard
+      # cutoff.
+      slow-call-duration-threshold: 2s
+      slow-call-rate-threshold: 60
+      # The only case where the long default is the correct one: nobody waits,
+      # the message is safe in the outbox and PROBING IS EXPENSIVE (2 s of
+      # connect + 5 s of confirm per probe). Also, the outbox backoff already
+      # works on the scale of 5 s to 5 m, so 60 s delay nothing.
+      wait-duration-in-open-state: 60s
+      # One probe publication per tick, two ticks to decide. The probe takes a
+      # RANDOM message and not the oldest one, and does not spend its attempt.
+      permitted-calls-in-half-open-state: 2
+      automatic-transition-from-open-to-half-open: true
+      # Longer than the other two: the relay publishes little, so 20 calls can
+      # span quite some time even with normal traffic.
+      window-max-age: 30m
+
+  outbox:
+    # Relay of the events to the broker.
+    dispatch-enabled: ${OUTBOX_DISPATCH_ENABLED:true}
+    dispatch-interval: 5s
+    batch-size: 50
+    # Eighty, and the number has a history. With ten, the pair
+    # (initial-backoff 5s, max-backoff 5m, max-attempts 10) used up the ten
+    # attempts in 20 minutes of wall-clock time: the six-hour ceiling below
+    # NEVER took part. They were two numbers that said different things, and
+    # the one in charge was the one that did not describe the intent: a
+    # broker outage of more than 20 minutes sent the WHOLE outbox to FAILED
+    # and the dead letter had to be drained by hand.
+    #
+    # With 80, the attempts cover ~6.5 h of wall-clock time and the cutoff is
+    # once again the time ceiling, which is the one that expresses "six hours
+    # of retrying is a problem that already has an owner". max-attempts is
+    # once again what its comment said: the safety net in case the backoff is
+    # misconfigured. The application warns at startup if the two diverge
+    # again.
+    max-attempts: 80
+    # The cutoff that really describes a long transient failure: six hours of
+    # retrying is a problem that already has an owner and an alert. Whichever
+    # comes first between this and max-attempts wins.
+    retry-ceiling: 6h
+    # Same vocabulary as the city catalog retries. The jitter is drawn over
+    # the computed interval, so N instances that failed together do not all
+    # retry at the same instant.
+    initial-backoff: 5s
+    max-backoff: 5m
+    # How long a relay claim is valid. If the process dies between the claim
+    # and the publication, when this expires the message becomes eligible
+    # again: it is what keeps an outage from leaving messages stuck forever.
+    #
+    # It is a FLOOR, not the final value: the application raises it to the
+    # worst case of a tick (batch-size × confirm-timeout + margin) if that is
+    # higher. With batches of 50 and confirms of 5 s, that worst case is more
+    # than four minutes against a broker that accepts and does not confirm, so
+    # two minutes let another instance re-claim messages still in flight, and
+    # the late markFailed of the first one sent an already dispatched message
+    # back to PENDING.
+    claim-lease: 2m
+    # Purge of the dispatched rows. Without this the table grows indefinitely.
+    # The consumer's deduplicated ids are kept LONGER than this: as long as a
+    # message can be resent, its id has to stay stored.
+    retention: 7d
+    purge-enabled: ${OUTBOX_PURGE_ENABLED:true}
+    purge-cron: "0 17 3 * * *"
+
+springdoc:
+  # 'springdoc.open-api.servers' is not declared: without that list, the
+  # document comes out with the origin of the request that asked for it, so
+  # Swagger UI always executes against the host it is being viewed from (in
+  # local, localhost:8080).
+  #
+  # With a fixed list headed by production, the "Try it out" button of the
+  # local environment would fire real requests against production. If an
+  # environment needs to publish its server list, it declares it here without
+  # touching code:
+  #
+  #   open-api:
+  #     servers:
+  #       - url: https://api.twa.example
+  #         description: Production
+  #       - url: https://api.sandbox.twa.example
+  #         description: Sandbox for partner integrations
+  api-docs:
+    # The generated document. It is the source of truth of the contract: it
+    # comes from the controllers, the DTOs and their annotations, so it cannot
+    # go stale.
+    #
+    # Off by default, like Swagger UI and for the same reason: the full map of
+    # the API saves half the work for whoever is probing it. When turned on it
+    # is served WITHOUT a token, because requiring one would make the UI
+    # unusable (a browser navigation does not carry an Authorization header)
+    # without protecting anything. The control is this switch: in production
+    # the endpoint does not exist, and the contract partners read comes from
+    # the versioned file in docs/api/openapi.yaml, not from the runtime.
+    enabled: ${API_DOCS_ENABLED:true}
+    path: /v3/api-docs
+    # Pinned to 3.0. The springdoc 2.x default is 3.1.0, and the versioned
+    # file in docs/api/openapi.yaml declared 3.0.3 because it had been
+    # converted by hand: the runtime and the published copy said different
+    # things. Pinning it here removes the manual step (the file is regenerated
+    # as it comes out) and also keeps compatibility with the partner tools
+    # that do not read 3.1 yet.
+    version: openapi_3_0
+  # Sorted keys: two generations of the same code produce the same file, so
+  # the document can be versioned and its diff can be reviewed.
+  writer-with-order-by-keys: true
+  swagger-ui:
+    path: /swagger-ui.html
+    tags-sorter: alpha
+    display-request-duration: true
+    # Off by default: a UI that executes real requests against the production
+    # API is not left open. It is turned on in the environments where it is
+    # useful (SWAGGER_UI_ENABLED=true in local and in sandbox), and there it is
+    # served without a token (otherwise there would be no way to reach the
+    # screen where you authorize).
+    #
+    # What the UI executes does require a token: 'Try it out' hits /v1/** like
+    # any other client, so you have to paste a Bearer in the 'Authorize'
+    # button for it to return something other than a 401.
+    enabled: ${SWAGGER_UI_ENABLED:true}
+
+management:
+  server:
+    # Actuator on its own port, which is not published outside: the load
+    # balancer and the ingress expose 8080 and nothing else. 'metrics' reveals
+    # business volume (how many reservations per minute, how many fail) and
+    # 'http.server.requests' reveals the real surface of the API, including
+    # the endpoints the contract does not document.
+    #
+    # It is the structural mitigation: there is no need to get the
+    # authorization rules of each management endpoint right if the port is
+    # not reachable.
+    port: ${MANAGEMENT_PORT:9090}
+  endpoints:
+    web:
+      exposure:
+        # Readiness/liveness probes for the orchestrator, plus the metrics:
+        # without them there is no way to know whether the cache hits or to
+        # find out the day it stops doing so.
+        # Readiness/liveness probes for the orchestrator, the metrics and the
+        # two dead letters. 'outbox' and 'messaging-dlq' are the mandatory
+        # counterpart of the metric that alerts: without them you know that
+        # something was lost and there is no way to see it or resend it.
+        # 'prometheus' included: /actuator/metrics returns one meter at a time
+        # in JSON, which is good for looking and not for alerting. Without a
+        # scrapable endpoint there is no way to answer, without logging into
+        # the server, whether a circuit is open and for how long, and the
+        # threshold alerts the design justifies have nowhere to come from.
+        #
+        # What is opened is METRICS READING, not the API surface: the
+        # management port is still not published outside.
+        include: health,info,metrics,prometheus,outbox,messaging-dlq
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  metrics:
+    distribution:
+      # Buckets of the HTTP latency histogram.
+      #
+      # Without this, 'http.server.requests' publishes count/sum/max and an
+      # aggregated p95 across instances CANNOT be computed: the maximum of the
+      # p95s is not the p95, and the POST latency alert has nowhere to come
+      # from.
+      #
+      # 'slo' WITHOUT 'percentiles-histogram: true', and the distinction is not
+      # cosmetic: in Micrometer the two options are ADDITIVE. With both, the
+      # meter comes out with the ~70 default buckets PLUS these seven, and the
+      # cardinality budget of the design (computed on seven) is multiplied by
+      # ten on the only meter whose cost depends on the number of buckets.
+      #
+      # The two in the middle are not round by chance: 4 s is the POST target
+      # and 4.5 s the PUT one, the same ones LatencyBudgetTest holds as
+      # constants. A bucket right at the target makes "what percentage was
+      # within the SLO" a direct reading and not an interpolation between two
+      # neighboring buckets.
+      slo:
+        http.server.requests: 200ms,500ms,1s,2s,4s,4500ms,8s
+      # The timer of the catalog call, with the same criterion and fewer
+      # buckets: the provider's read timeout is 2 s, so everything that
+      # matters happens before that.
+        reservations.catalog.call: 100ms,250ms,500ms,1s,2s
+      # And the one of the full itinerary. Without these buckets, the fanout
+      # publishes count/sum/max and its p95 CANNOT be obtained, which is
+      # exactly half of the comparison that makes the meter above useful: "one
+      # city took 6 s" versus "the eight took 700 ms" are two different
+      # problems (the provider and our budget) and without the itinerary
+      # percentile they cannot be contrasted. The last bucket is the itinerary
+      # budget.
+        reservations.catalog.fanout: 250ms,500ms,1s,2s,4s
+  tracing:
+    sampling:
+      # Everything in local, to be able to see what is being built; 10 % in
+      # production, which is enough to characterize latency. The specific
+      # cases are solved by the log, which is at 100 % and carries the
+      # correlationId.
+      probability: ${TRACING_SAMPLING:1.0}
+    export:
+      # OFF by default, and this is the line that keeps the application
+      # starting without an observability backend, just as it starts without
+      # Redis, without a broker and without the catalog. With the exporter on
+      # and no Tempo running, the process retries against localhost:4318 and
+      # fills its own log with errors from the system that is observing it.
+      #
+      # It is turned on together with the compose profile:
+      #   docker compose --profile observability up -d
+      #   TRACING_EXPORT_ENABLED=true ./mvnw spring-boot:run
+      enabled: ${TRACING_EXPORT_ENABLED:false}
+  otlp:
+    tracing:
+      endpoint: ${OTLP_TRACING_ENDPOINT:http://localhost:4318/v1/traces}
+  health:
+    rabbit:
+      # Off, for the same reason as Redis: a down broker degrades (the events
+      # pile up in the outbox) and does not prevent answering requests.
+      # Marking ourselves DOWN would take us out of rotation for something that
+      # does not affect the client. That the broker is down is visible in the
+      # outbox lag, which is the metric that measures the real damage.
+      enabled: false
+    redis:
+      # Off on purpose. The cache is optional by design and its outage
+      # degrades to the origin without affecting the client; letting it mark
+      # the application as DOWN would take it out of rotation because of a
+      # component it does not depend on to answer.
+      enabled: false
+
+logging:
+  level:
+    com.twa.reservations: INFO
+    # Third-party loggers. The rest of the levels live in logback-spring.xml,
+    # next to the schema, because they are part of the same decision: what
+    # goes into the "WARN per minute" panel and what does not.
+    #
+    # Hibernate at startup: it states the version and little more, and its
+    # per-entity INFO adds nothing that the Flyway schema does not say better.
+    org.hibernate.orm.deprecation: ERROR

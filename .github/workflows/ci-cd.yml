@@ -1,0 +1,871 @@
+# =============================================================================
+# flight-reservations — continuous integration and image publishing
+# =============================================================================
+#
+# Six jobs and a graph that reads only one way:
+#
+#     unit ─────────┬──▶ image   (always builds; publishes only from main)
+#                   │
+#     integration ──┴──▶ sonar   (analysis and quality gate)
+#
+#     lint                     ┐ wait for nobody
+#     security-scan            ┘ and nobody waits for them
+#
+# 'image' and 'sonar' both declare 'needs: [unit, integration]'. In GitHub
+# Actions a job with 'needs' does NOT start if any of the jobs it waits for
+# failed or was cancelled: there is no way to publish an image from a commit
+# whose tests did not pass.
+#
+# 'image', 'sonar' and 'security-scan' run IN PARALLEL and none depends on
+# another. It is deliberate: neither static analysis nor the dependency scan
+# has any reason to delay publishing an artifact whose 798 tests already
+# passed, and an outage of an external service (sonarcloud.io, ghcr.io) has no
+# reason to prevent publishing an image.
+#
+# That does not turn them into decorative reports. Both really fail (the
+# Sonar quality gate and the 'exit-code: 1' in trivy.yaml) and the place where
+# that blocks something is the pull request, by declaring them required status
+# checks: there a quality or security decision can be discussed and fixed
+# before it gets into main.
+#
+# 'lint' and 'security-scan' also do not wait for the tests, for the same
+# reason: they are the two shortest jobs in the file (both under a minute) and
+# it pays to have their verdict before any other. Neither needs anything to
+# compile.
+#
+# The dependency scan is short BECAUSE it keeps no local database: it
+# generates the SBOM with CycloneDX and matches it with Trivy, whose database
+# travels as a ~50 MB OCI artifact. The counterpart (OWASP Dependency-Check,
+# which identifies by fingerprint and sees jars embedded inside other jars, at
+# the cost of downloading the whole NVD) did not disappear: it runs every
+# night against 'main' in '.github/workflows/security-nightly.yml', where
+# nobody is waiting for it.
+#
+# There is not a single 'continue-on-error' in this file. It turns a red step
+# into a green job: the graph goes on and the image is published anyway. A
+# pipeline like that is more dangerous than no pipeline, because it also gives
+# a success signal.
+#
+# 'if: always()' appears only in the steps that PUBLISH RESULTS (the test
+# summary, the XML upload), which must run precisely when the suite failed;
+# otherwise, the only case where the report is needed is the only one where it
+# is not generated.
+
+name: CI
+
+on:
+  # --- Working branch: tests only ---------------------------------------------
+  # The author needs to know within minutes whether they broke something, on
+  # the branch where they broke it and before opening the PR. The image is not
+  # built here: it is ~1.5 more minutes in the short loop, and what the image
+  # checks (that the Dockerfile still builds) is checked anyway in the PR,
+  # before it reaches main.
+  push:
+    branches:
+      - 'main'
+      - 'feature/**'
+
+  # --- Pull request to main: everything except publishing ---------------------
+  # The 'push' event tests the TIP OF THE BRANCH. The 'pull_request' event
+  # tests 'refs/pull/N/merge': the result of merging that branch with the
+  # CURRENT main. They are two different commits and two different risks: the
+  # branch can be green and break when integrated with something that got into
+  # main in the meantime. What a required status check protects is this event.
+  #
+  # A PR from a fork triggers this event with a read-only GITHUB_TOKEN and
+  # WITHOUT access to the repository secrets: GitHub guarantees that, not this
+  # file. That is why the CI of an external PR is safe; 'image' does not
+  # publish and 'sonar' is skipped (see their conditions).
+  pull_request:
+    branches:
+      - 'main'
+
+# Cancel the previous run of the SAME ref when a new push arrives: nobody needs
+# the result of a commit that is already behind, and on an active branch that
+# is half of the runner minutes.
+#
+# On main it is NOT cancelled. A main run can be in the middle of a push to the
+# registry; killing it leaves a tag pointing to a half-uploaded image.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Minimum default permission for the WHOLE workflow: read the code and nothing
+# else. Each job adds, on top of this base, only what it uses. Without this
+# line the token inherits the organization's default permissions, which in old
+# repositories are still write access to almost everything.
+permissions:
+  contents: read
+
+env:
+  # Not a single value here is secret. The only secret of the workflow is
+  # SONAR_TOKEN; the registry authenticates with the ephemeral GITHUB_TOKEN
+  # that GitHub issues for each run and that nobody has to create or rotate.
+  REGISTRY: ghcr.io
+  IMAGE_NAME: flight-reservations
+  # Java: the same 21 that .sdkmanrc pins and that <java.version> in the pom
+  # declares. Temurin, the same vendor as the Dockerfile runtime image.
+  JAVA_VERSION: '21'
+  JAVA_DISTRIBUTION: temurin
+  MAVEN_ARGS: '-B -ntp --errors'
+
+jobs:
+
+  # ===========================================================================
+  # 1. Unit tests — the short loop
+  # ===========================================================================
+  # 650 tests, no Docker and no network. This is where the two guards that
+  # must stop the pipeline live: HexagonalArchitectureTest (ArchUnit) and
+  # OpenApiContractTest. They are in surefire, not in failsafe, so this job
+  # runs them and there is no need to wait for the integration tests to know
+  # that the architecture or the contract broke.
+  #
+  # It runs IN PARALLEL with 'integration' and not before it. The reason is
+  # response time, not total time: the long job sets the critical path anyway,
+  # but the most frequent failure (a unit test, an ArchUnit rule) shows up at
+  # ~2 minutes instead of ~4. The cost is compiling twice, and in a public
+  # repository runner minutes are free.
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # No history: this job does not use it and cloning 1 commit instead of
+          # the whole repository saves several seconds. ('sonar' does need it
+          # and asks for it in full there.)
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: JDK ${{ env.JAVA_VERSION }} + Maven repository cache
+        uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          # Caches ~/.m2/repository keyed on the hash of pom.xml. It is ~400 MB
+          # that, cold, download in ~90 s and, warm, restore in ~15 s. The key
+          # is the POM hash and not the branch: two branches with the same
+          # dependencies share the same entry.
+          cache: maven
+
+      - name: Compile and run the unit tests
+        # './mvnw test' and not './mvnw verify': failsafe (*IT) does not run
+        # here. Neither does the PII gate, because it is bound to the 'verify'
+        # phase: it runs in the integration job, which is also where there is
+        # integration test output to check.
+        run: ./mvnw ${{ env.MAVEN_ARGS }} test
+
+      - name: Test report in the workflow summary
+        # 'always()' on purpose and ONLY here: the report is needed above all
+        # when the suite failed. The previous step already marked the job as
+        # failed; this one does not rescue it, it only explains why.
+        if: ${{ always() }}
+        run: python3 scripts/ci-test-summary.py target/surefire-reports
+
+      - name: Check that docs/api/openapi.yaml is not stale
+        # OpenApiContractTest compares the document springdoc generates against
+        # the CODE (the handler mappings, the status codes of the
+        # @RestControllerAdvice, the security schemes). That leaves a gap: the
+        # versioned file partners read can lag behind the generated document
+        # without any test failing.
+        #
+        # This closes it: it regenerates the file with the dumper the
+        # repository already has and requires the result to be identical to
+        # the committed one. If it differs, the build fails and the message
+        # gives the exact command to fix it.
+        run: |
+          ./mvnw ${{ env.MAVEN_ARGS }} test -Dtest=OpenApiDocumentDumpTest -Dopenapi.dump=true -DfailIfNoTests=false
+          if ! git diff --quiet -- docs/api/openapi.yaml; then
+            {
+              echo "## ❌ Stale OpenAPI contract"
+              echo ""
+              echo "\`docs/api/openapi.yaml\` does not match what springdoc generates from the code."
+              echo "Regenerate it and commit the result:"
+              echo ""
+              echo '```bash'
+              echo './mvnw test -Dtest=OpenApiDocumentDumpTest -Dopenapi.dump=true'
+              echo '```'
+              echo ""
+              echo "<details><summary>Diff</summary>"
+              echo ""
+              echo '```diff'
+              git --no-pager diff -- docs/api/openapi.yaml | head -200
+              echo '```'
+              echo ""
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error file=docs/api/openapi.yaml::The versioned contract does not match the one generated from the code. Regenerate it with: ./mvnw test -Dtest=OpenApiDocumentDumpTest -Dopenapi.dump=true"
+            exit 1
+          fi
+
+      - name: Save the surefire XML files
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: surefire-reports-${{ github.run_id }}
+          path: target/surefire-reports/
+          retention-days: 7
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # 2. Formatting — Spotless
+  # ===========================================================================
+  # The shortest job in the file (~40 s, almost all JVM startup) and the first
+  # one to finish. No 'needs': it does not need anything to compile, because
+  # Spotless parses the files on its own.
+  #
+  # It is a separate job and not a step of 'unit' on purpose. If formatting
+  # hung from the same job as the tests, a misplaced brace would turn the
+  # check called "Unit tests" red, and a misattributed failure costs more than
+  # the minute it takes to fix: that is how a team starts saying the tests are
+  # flaky. Here, what says red says "Formatting".
+  #
+  # It does not block 'image', just like 'sonar' and 'security-scan': a
+  # misplaced brace does not change the bytecode and is no reason not to
+  # publish an artifact whose 798 tests passed. Where it blocks is in the pull
+  # request, as a required status check.
+  lint:
+    name: Formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: JDK ${{ env.JAVA_VERSION }} + Maven repository cache
+        uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
+
+      - name: Check the formatting
+        id: spotless
+        # 'spotless:check' does not compile: it compares each file against what
+        # the formatter would produce. The configuration (palantir, unused
+        # imports, the text files and the exclusions) is in the pom, so this
+        # command gives exactly the same result when run by hand.
+        run: ./mvnw ${{ env.MAVEN_ARGS }} spotless:check
+
+      - name: Explain how to fix it
+        # Only when it failed. The message Spotless leaves in the log is a list
+        # of diffs that can have hundreds of lines; what is needed on top, in
+        # the panel, is the command.
+        if: ${{ failure() && steps.spotless.outcome == 'failure' }}
+        run: |
+          {
+            echo "## ❌ Formatting"
+            echo ""
+            echo "Some files are not the way the formatter would leave them."
+            echo ""
+            echo '```bash'
+            echo './mvnw spotless:apply'
+            echo '```'
+            echo ""
+            echo "Then commit the result. There is nothing to discuss about style:"
+            echo "palantir-java-format is not configurable, so there are no rules to negotiate"
+            echo "and no configuration file where someone could change them."
+            echo ""
+            echo "The file-by-file detail is in the log of the previous step."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ===========================================================================
+  # 3. Integration tests — real PostgreSQL and RabbitMQ
+  # ===========================================================================
+  # 148 tests that start containers with Testcontainers. They need the
+  # runner's Docker daemon, which ubuntu-24.04 already ships: that is why these
+  # tests run here and NOT inside the 'docker build' (see the Dockerfile
+  # comment about -DskipTests).
+  #
+  # This job is also the one that produces the COVERAGE Sonar consumes.
+  # './mvnw verify' runs the two JaCoCo agents (one for surefire and one for
+  # failsafe, because they fork different JVMs), merges the two .exec files and
+  # emits a single jacoco.xml. Measuring only the unit tests would make the
+  # outbound adapters look untested, which is exactly the opposite of the
+  # truth.
+  #
+  # The suite needs no external credential: the tokens are development HMAC,
+  # the external catalog is replaced by a stub when 'base-url' is empty and
+  # messaging is turned off by a property. This job, then, receives not a
+  # single secret, which also means it can safely run on a PR from a fork.
+  integration:
+    name: Integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    env:
+      # Ryuk is the container that cleans up orphan containers when the JVM
+      # dies without tidying up. On an ephemeral runner (the whole VM is
+      # destroyed when the job ends) there is nothing to clean: turning it off
+      # saves a container, its pull and a few seconds of startup on every run.
+      # Do NOT do this on a development machine, where it does leave garbage.
+      TESTCONTAINERS_RYUK_DISABLED: 'true'
+      TESTCONTAINERS_CHECKS_DISABLE: 'true'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: JDK ${{ env.JAVA_VERSION }} + Maven repository cache
+        uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
+
+      - name: Pre-pull the Testcontainers images
+        # EXACT tags, the same ones AbstractPostgresIT and AbstractRabbitIT
+        # declare. Pulling them here and not inside the test has two effects:
+        # the pull happens in parallel (the two '&' and the 'wait'), and the
+        # download time stops counting against the Testcontainers startup
+        # timeout, which is where the flaky failures come from that get
+        # retried by hand and end up teaching people to distrust the pipeline.
+        run: |
+          docker pull --quiet postgres:17-alpine &
+          docker pull --quiet rabbitmq:4-management-alpine &
+          wait
+
+      - name: Full suite + coverage + PII gate
+        # './mvnw verify' runs surefire, then failsafe, then the JaCoCo merge
+        # and report, and finally the exec-maven-plugin with
+        # scripts/pii-log-gate.sh, which greps the captured output of the WHOLE
+        # suite against the personal data patterns. If any of the four fails,
+        # this job goes red, and with it 'image' and 'sonar'.
+        run: ./mvnw ${{ env.MAVEN_ARGS }} verify
+
+      - name: Test report in the workflow summary
+        if: ${{ always() }}
+        run: python3 scripts/ci-test-summary.py target/surefire-reports target/failsafe-reports
+
+      - name: Save the surefire and failsafe XML files
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-reports-${{ github.run_id }}
+          path: |
+            target/surefire-reports/
+            target/failsafe-reports/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Save what Sonar needs
+        # Compiled classes + coverage report + test results. It is ~4 MB and
+        # it saves the analysis job from compiling again and running the 798
+        # tests, which would be four more minutes of critical path. It also
+        # guarantees that Sonar analyzes EXACTLY the bytecode that was tested,
+        # and not a recompiled one that could differ.
+        #
+        # From the coverage report ONLY the jacoco.xml goes, which is the only
+        # thing Sonar reads. The whole directory is 6.5 MB because it includes
+        # the browsable HTML report, which nobody looks at here.
+        #
+        # The five paths hang from 'target/', so the action uses that
+        # directory as the artifact root and the 'download' below restores it
+        # as is.
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sonar-input-${{ github.run_id }}
+          path: |
+            target/classes/
+            target/test-classes/
+            target/site/jacoco-merged/jacoco.xml
+            target/surefire-reports/
+            target/failsafe-reports/
+          retention-days: 1
+          if-no-files-found: error
+
+  # ===========================================================================
+  # 4. Static analysis and coverage — SonarQube Cloud
+  # ===========================================================================
+  # It runs in parallel with 'image'. It does not block it and nothing blocks
+  # it: the quality gate is a decision about code quality, and the place where
+  # it is made is the pull request. Configuring this job as a required status
+  # check on main is what gives it teeth.
+  sonar:
+    name: SonarQube Cloud
+    needs: [unit, integration]
+    # It is skipped on PRs from forks. It is not a concession: GitHub does NOT
+    # hand secrets to a workflow triggered by a fork, so SONAR_TOKEN would be
+    # empty and the scanner would fail with a 401 that says nothing about the
+    # code. A skipped, readable job is better than a red one for a reason the
+    # PR author cannot fix. The analysis of that code happens anyway when the
+    # PR is merged into main.
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # fetch-depth: 0 — the FULL history, and this is the only job that
+          # asks for it. Sonar uses git blame for two things that are half of
+          # its value: attributing each issue to whoever introduced it, and
+          # deciding what "new code" is (which is what the quality gate really
+          # judges). With a shallow clone, every line shows up with the date
+          # of the clone: the gate would end up evaluating the whole repository
+          # on every run and would always fail.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: JDK ${{ env.JAVA_VERSION }} + Maven repository cache
+        uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
+
+      - name: Sonar analyzer cache
+        # The scanner downloads the analysis plugins from the server on every
+        # run (~100 MB). Cached, that is ~20 s less per run. The key carries no
+        # hash of anything because the content does not depend on the code: it
+        # invalidates itself when SonarCloud publishes new analyzers and the
+        # partial restore is enough.
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.sonar/cache
+          key: sonar-${{ runner.os }}
+          restore-keys: sonar-${{ runner.os }}
+
+      - name: Restore classes and coverage
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: sonar-input-${{ github.run_id }}
+          path: target
+
+      - name: Analyze and wait for the quality gate
+        env:
+          # The token is the ONLY secret of the workflow. It comes in through
+          # 'env' and not interpolated inside the 'run': '${{ ... }}' is
+          # substituted textually into the script before a shell exists, so a
+          # value with special characters would stop being data. The scanner
+          # reads it from the environment variable on its own; it is not passed
+          # as a flag, which would stay in the process list.
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          # The scanner needs it to detect the PR and decorate it. GitHub issues
+          # it for this run, it lasts as long as the job and here it is used in
+          # read mode.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SONAR_TOKEN}" ]; then
+            echo "::error::The SONAR_TOKEN secret is missing. Generate it in SonarQube Cloud (My Account → Security) and add it in Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+          # 'sonar:sonar' WITHOUT a lifecycle phase in front: the downloaded
+          # artifact already brings target/classes and the jacoco.xml, so there
+          # is nothing to compile. Putting 'verify sonar:sonar' here would run
+          # the 798 tests again for nothing.
+          #
+          # The coordinates (host, organization, projectKey and where to read
+          # the coverage from) are in the pom <properties>, not here: that way
+          # './mvnw sonar:sonar' by hand points to the same project and there
+          # are not two places to get wrong.
+          #
+          # 'qualitygate.wait=true' is what turns this into a gate and not a
+          # report. Without that flag the scanner uploads the metrics and ends
+          # green no matter what: the panel would say new code coverage dropped
+          # to 40% and the check would still be OK. It costs between 30 and
+          # 90 s of waiting while the server processes, and that is why this
+          # job is off the path of 'image'.
+          ./mvnw ${MAVEN_ARGS} sonar:sonar -Dsonar.qualitygate.wait=true
+
+      - name: Check that the analysis measured something
+        # WHY THIS STEP EXISTS
+        # 'qualitygate.wait=true' makes the previous step fail if the gate
+        # comes out red. That turns it into a real gate... as long as the gate
+        # has something to judge.
+        #
+        # The "Sonar way" profile judges NEW CODE. When Sonar cannot work out
+        # what is new, the result is "0 New Lines of Code" and ALL conditions
+        # pass vacuously: the panel says "Passed", this job goes green, and
+        # nobody measured a single line.
+        #
+        # It is not hypothetical: it happened in this repository. SonarCloud
+        # had 'master' as the main branch (a branch that does not exist here)
+        # and registered 'main' as a short-lived branch pointing to it.
+        # Coverage was uploaded perfectly (86.3%) and the gate had gone weeks
+        # without evaluating anything.
+        #
+        # This step queries the API and fails if the analysis ended up
+        # degraded: if the analyzed branch is not the main one, if there is no
+        # coverage measure (the literal check that the jacoco.xml arrived) or
+        # if Sonar left any warning.
+        if: ${{ always() }}
+        env:
+          # The coordinates come from the pom, which is where they already live,
+          # and by the same path the image job uses for the version: it is
+          # parsed with Python so as not to depend on 'help:evaluate', which
+          # starts a whole JVM to read two strings.
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_BRANCH: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          SONAR_PULL_REQUEST: ${{ github.event_name == 'pull_request' && github.event.number || '' }}
+          REPO_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          ns='{http://maven.apache.org/POM/4.0.0}'
+          read_prop() {
+            python3 -c "import xml.etree.ElementTree as ET,sys; print(ET.parse('pom.xml').getroot().find('${ns}properties/${ns}$1').text.strip())"
+          }
+
+          SONAR_PROJECT_KEY="$(read_prop sonar.projectKey)" \
+          SONAR_HOST_URL="$(read_prop sonar.host.url)" \
+          python3 scripts/ci-sonar-summary.py
+
+      - name: Link to the analysis
+        if: ${{ always() }}
+        run: |
+          {
+            echo "## 📊 SonarQube Cloud"
+            echo ""
+            echo "[See the analysis of this commit](https://sonarcloud.io/summary/new_code?id=andres-sacco_building-a-project-from-scratch-with-ai&branch=${GITHUB_REF_NAME})"
+            echo ""
+            echo "If this job is red, it is the quality gate: coverage on new code,"
+            echo "duplication, or new issues. The detail is in the link, by file and by line."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ===========================================================================
+  # 5. Security — known vulnerabilities in the dependencies
+  # ===========================================================================
+  # NO 'needs', on purpose: resolving the dependency tree does not need any
+  # test to pass, so this job starts at t=0 and its verdict is ready before
+  # the tests' one.
+  #
+  # Nobody waits for it either: it does not block 'image'. Same criterion as
+  # with Sonar. Being able to publish an image cannot be tied to the
+  # availability of an external service. Where this job DOES block something is
+  # in the pull request, as a required status check, and there it really
+  # blocks, because 'trivy.yaml' declares 'exit-code: 1'.
+  #
+  # HOW IT IS BUILT, AND WHY IT IS NOT A SINGLE STEP
+  # They are two tools with a contract in between:
+  #
+  #   ./mvnw cyclonedx:makeAggregateBom   → target/bom.json   (who is there)
+  #   trivy sbom target/bom.json                              (who is vulnerable)
+  #
+  # Maven is the only one that knows what really gets resolved (transitive
+  # dependencies, <dependencyManagement>, the Spring Boot parent), and Trivy is
+  # the only one that knows what is published as vulnerable. Splitting it in
+  # two keeps each one from guessing half of the other: a scanner that parses
+  # the pom by hand gets the transitive dependencies wrong, and a Maven that
+  # keeps a local CVE database is exactly what took minutes here.
+  #
+  # WHY IT IS NOT OWASP DEPENDENCY-CHECK
+  # It used to be. It kept a local copy of the whole NVD: 30 to 60 minutes
+  # cold, ~2 minutes with a warm cache, a secret someone has to request and
+  # add (NVD_API_KEY), and a job that died on PRs from forks because GitHub
+  # does not hand secrets there. The Trivy database travels as a ~50 MB OCI
+  # artifact: the whole job takes less than the other one's daily delta took,
+  # and it needs no credential.
+  #
+  # What is lost is real and is covered separately: Trivy identifies by
+  # COORDINATES and does not see a jar embedded inside another jar.
+  # Dependency-Check, which identifies by fingerprint, does see it, and it
+  # still runs every night against 'main' in
+  # '.github/workflows/security-nightly.yml'. Coverage was not cut; it was
+  # taken off the critical path of every pull request.
+  security-scan:
+    name: Dependency vulnerabilities
+    runs-on: ubuntu-24.04
+    # Ten and not thirty: there is no database to download anymore. If this
+    # job ever takes ten minutes, something broke, and that is exactly what a
+    # timeout has to say.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: JDK ${{ env.JAVA_VERSION }} + Maven repository cache
+        uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
+
+      - name: Generate the SBOM
+        # It does not compile. 'cyclonedx:makeAggregateBom' resolves the
+        # dependency tree and writes it to target/bom.json; compiling here
+        # would be an extra minute for nothing.
+        #
+        # The formats, the scope and the file name are in the pom, not here:
+        # that way './mvnw cyclonedx:makeAggregateBom' by hand produces the same
+        # SBOM as the CI.
+        run: ./mvnw ${{ env.MAVEN_ARGS }} cyclonedx:makeAggregateBom
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          # Version pinned for the same reason the actions are pinned by SHA:
+          # 'latest' is a pointer someone else moves, and a scanner that
+          # changes version on its own also changes what it considers a
+          # failure.
+          version: v0.74.0
+
+      - name: Today's date, for the cache key
+        id: date
+        # The key CANNOT include 'github.run_id': it is unique per run, so the
+        # primary key would NEVER hit and every run would write a new entry.
+        # The repository cache quota is 10 GB and it is evicted by age: a key
+        # that never hits not only saves nothing, it also wipes out the caches
+        # of the other jobs. What is needed is a key that changes ONCE A DAY.
+        run: echo "today=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Vulnerability database cache
+        # It is not THE optimization of this job (the database is ~50 MB and
+        # downloads in seconds); it is protection against the rate limit of
+        # ghcr.io, which is where Trivy downloads it from anonymously.
+        #
+        # With 'restore-keys', while today's entry does not exist it starts
+        # from yesterday's instead of from zero, and Trivy, which knows its
+        # database expires after 24 h, discards it and downloads the new one on
+        # its own. The cache cannot leave it looking at old data without it
+        # noticing: that is the difference with a vulnerability database
+        # managed by hand.
+        #
+        # The path is NOT inside '~/.m2/repository': 'setup-java' manages that
+        # one and two caches on the same path do not add up, they evict each
+        # other.
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ runner.os }}-${{ steps.date.outputs.today }}
+          restore-keys: |
+            trivy-db-${{ runner.os }}-
+
+      - name: Scan the SBOM
+        # The threshold (HIGH,CRITICAL), the 'exit-code: 1', the exceptions
+        # file and the output format are in 'trivy.yaml', which Trivy reads on
+        # its own from the working directory. That is why this step is the bare
+        # command: running it by hand after generating the SBOM gives exactly
+        # the same verdict as the CI.
+        #
+        # There is no secret in this job. A PR from a fork (which GitHub runs
+        # without access to the repository secrets) runs this full scan and its
+        # author sees the same result they would see in an internal PR.
+        run: trivy sbom target/bom.json
+
+      - name: Summary in the workflow panel
+        # 'always()': the report is needed above all when the previous step
+        # failed. If it only ran on green, the only case where it is useful
+        # would be the only one where it is not generated.
+        if: ${{ always() }}
+        run: python3 scripts/ci-security-summary.py target/trivy-report.json
+
+      - name: Upload the SBOM and the report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-and-scan-${{ github.run_id }}
+          # Both files, not only the report. The SBOM is what you need the day a
+          # new CVE is published and you have to answer "does this version have
+          # it?" without rebuilding the project, and it is also what allows
+          # diffing two runs to see which dependency came in.
+          path: |
+            target/bom.json
+            target/trivy-report.json
+          retention-days: 30
+          if-no-files-found: warn
+  # ===========================================================================
+  # 6. The image — always built, published only from main
+  # ===========================================================================
+  # In a PR it is built and NOT published. That is what makes a broken
+  # Dockerfile (a base tag that no longer exists, a COPY to a path that moved)
+  # get discovered before the merge and not on the first push to main.
+  # Building without publishing needs no credential, so it also works on a PR
+  # from a fork.
+  image:
+    name: Container image
+    needs: [unit, integration]
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+      # The only extra permission, and only the publishing step uses it.
+      # GitHub downgrades it to read on its own in workflows triggered by a
+      # fork, which is precisely where nothing is published.
+      #
+      # No registry credential is needed: ghcr.io accepts the ephemeral
+      # GITHUB_TOKEN of this run. There is no PAT to create, rotate or revoke,
+      # and the token dies when the job ends.
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Compute tags
+        id: meta
+        run: |
+          set -euo pipefail
+          short_sha="$(echo "${GITHUB_SHA}" | cut -c1-12)"
+
+          # The image repository name, in lowercase: ghcr.io rejects uppercase
+          # and 'github.repository_owner' keeps whatever the account has.
+          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+
+          # The semantic version comes from the pom, which is where it already
+          # lives. find() on the root returns the DIRECT child: the project's
+          # <version>, never the one inside <parent> (Spring Boot's, fourteen
+          # lines above, which is what a grep would pick up).
+          # It is parsed with Python and not with 'mvnw help:evaluate' so this
+          # job does not need a JDK: it compiles nothing, it only builds the
+          # image.
+          pom_version="$(python3 -c "import xml.etree.ElementTree as ET; print(ET.parse('pom.xml').getroot().find('{http://maven.apache.org/POM/4.0.0}version').text.strip())")"
+
+          {
+            echo "short_sha=${short_sha}"
+            echo "pom_version=${pom_version}"
+            echo "repo=${REGISTRY}/${owner}/${IMAGE_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up buildx
+        # The 'docker-container' driver (the one this action creates) is the
+        # only one that can export and import layer cache. With the default
+        # driver, '--cache-to' does nothing and the build is always cold.
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Log in to ghcr.io
+        # Only when it is going to publish. In a PR this step does not even
+        # run, so a PR from a fork never tries to authenticate against
+        # anything.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # '--password-stdin' and not '-p': with '-p' the token stays on the
+          # command line, visible in the runner's process list and in any shell
+          # trace. Through stdin it touches neither argv nor the history.
+          echo "${GH_TOKEN}" | docker login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Build${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && ' and publish' || ' (without publishing)' }}
+        id: build
+        env:
+          REPO: ${{ steps.meta.outputs.repo }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          POM_VERSION: ${{ steps.meta.outputs.pom_version }}
+          PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+
+          # --- Tagging scheme ------------------------------------------------
+          #   sha-<12>       identifiable and unique per commit. It is the one
+          #                  used to know which commit produced an image.
+          #   <pom-version>  the semantic version, read from the pom.
+          #   main           movable pointer, so a human can do
+          #                  'docker pull ...:main' without looking up the SHA.
+          #
+          # 'latest' is not published. A movable tag does not answer the only
+          # question that matters during an incident: which code is running.
+          # And whoever consumes this image should reference it by DIGEST: a
+          # tag is a pointer that can be repointed, a digest is the hash of the
+          # content and cannot.
+          #
+          # --- org.opencontainers.image.source, and why it is overridden ----
+          # The Dockerfile carries that label with an old URL
+          # (github.com/andres-sacco/building-a-project-from-scratch-with-ai). In ghcr.io that label is not
+          # decorative: it is what TIES the package to the repository, and
+          # from that tie come the inherited visibility and the GITHUB_TOKEN
+          # write permission. With the wrong URL the package is orphaned.
+          #
+          # --- Why '--provenance=false' --------------------------------------
+          # With buildx attestations on, what gets uploaded is not an image
+          # manifest but an OCI INDEX that points to the image manifest PLUS
+          # the attestation one, and the digest the build returns is the
+          # index's. Turning it off makes the published digest the image's,
+          # which is the one someone will want to reference.
+          #
+          # --- Why the cache is 'type=gha' -----------------------------------
+          # It is ~500 MB with 'mode=max' (it includes the build stage, which
+          # is where the 400 MB Maven repository is and therefore where all the
+          # savings are) and in the Actions cache it is free: 10 GB per
+          # repository. It is what takes the build from ~2:50 cold to ~40 s.
+          args=(
+            --file Dockerfile
+            --tag "${REPO}:sha-${SHORT_SHA}"
+            --tag "${REPO}:${POM_VERSION}"
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}"
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}"
+            --label "org.opencontainers.image.version=${POM_VERSION}"
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            --cache-from "type=gha,scope=flight-reservations"
+            --cache-to   "type=gha,scope=flight-reservations,mode=max"
+            --provenance=false
+            --metadata-file /tmp/build-metadata.json
+          )
+
+          if [ "${PUBLISH}" = "true" ]; then
+            args+=(--tag "${REPO}:main" --push)
+          fi
+
+          docker buildx build "${args[@]}" .
+
+          if [ "${PUBLISH}" != "true" ]; then
+            {
+              echo "## 🔨 Image built (not published)"
+              echo ""
+              echo "The Dockerfile builds. Nothing is published from a pull request:"
+              echo "the image is published only on the push to \`main\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # The digest comes from the metadata of the push itself, not from a
+          # later 'docker inspect' or a registry query: either of those would
+          # resolve a TAG again, and between the push and the query the tag may
+          # have changed.
+          digest="$(jq -r '."containerimage.digest"' /tmp/build-metadata.json)"
+          [ -n "$digest" ] && [ "$digest" != "null" ] || { echo "::error::could not read the digest of the push"; exit 1; }
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## 📦 Image published to GitHub Container Registry"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Repository | \`${REPO}\` |"
+            echo "| Digest | \`${digest}\` |"
+            echo "| Tags | \`sha-${SHORT_SHA}\`, \`${POM_VERSION}\`, \`main\` |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo ""
+            echo "Immutable reference (the one to use, not the tag):"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${REPO}@${digest}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,368 @@
+{
+  "uid": "reservations-request-path",
+  "title": "Reservations — request path",
+  "description": "The six questions from §4 of the observability design, from the outside in: how many reservations, what percentage fails, how long the POST takes, how long the catalog takes, how many responses came out degraded and how much lag the outbox has. The panels in the top row are the counters behind the alerts: if one turns red, there is a rule in docker/prometheus/rules/reservations.yml that says what to do.",
+  "tags": ["reservations", "request"],
+  "timezone": "browser",
+  "editable": true,
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "env",
+        "label": "Environment",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(reservations_operations_total, env)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    { "type": "row", "title": "The six questions", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "collapsed": false },
+
+    {
+      "type": "stat",
+      "title": "Reservations per minute",
+      "description": "Successful creations, including degraded ones: a reservation created with stale catalog data is a reservation created.",
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(reservations_operations_total{env=~\"$env\", operation=\"create\", outcome=~\"ok|degraded\"}[5m])) * 60",
+          "legendFormat": "creations/min"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "decimals": 1, "color": { "mode": "fixed", "fixedColor": "text" } },
+        "overrides": []
+      },
+      "options": { "graphMode": "area", "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Writes with errors",
+      "description": "Alert 2 (P1) from 2 %. The denominator is writes only: a failing GET does not say the same thing as a failing creation.",
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(reservations_operations_total{env=~\"$env\", operation=~\"create|modify|confirm|cancel\", outcome=\"error\"}[10m])) or vector(0)) / clamp_min(sum(rate(reservations_operations_total{env=~\"$env\", operation=~\"create|modify|confirm|cancel\"}[10m])), 0.001)",
+          "legendFormat": "rate"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "red", "value": 0.02 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "POST p95",
+      "description": "Alert 3 (P1) from 4 s, which is the target of the resilience design. The bucket sits exactly at 4 s, so this is a reading and not an interpolation.",
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{env=~\"$env\", uri=\"/v1/reservations\", method=\"POST\"}[10m])))",
+          "legendFormat": "p95"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 2,
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "orange", "value": 2 },
+            { "color": "red", "value": 4 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Degraded responses",
+      "description": "Responses (not events) that went out with at least one piece of data that did not come from the source. It fires no alert: a degraded response is a response. It is the panel you show to product to decide whether the fallback is acceptable.",
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(reservations_requests_degraded_total{env=~\"$env\"}[10m])) or vector(0)) / clamp_min(sum(rate(reservations_operations_total{env=~\"$env\"}[10m])), 0.001)",
+          "legendFormat": "rate"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "yellow", "value": 0.05 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Outbox lag",
+      "description": "How long the oldest fact has been waiting to go out. Alert 4 (P1) at 5 minutes. The −1 is not a value: it is the gauge saying it could not read the database, and that has its own alert (number 9).",
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "max(reservations_outbox_lag_seconds{env=~\"$env\"})", "legendFormat": "lag" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "mappings": [
+            { "type": "value", "options": { "-1": { "text": "no data", "color": "purple", "index": 0 } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "orange", "value": 60 },
+            { "color": "red", "value": 300 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    {
+      "type": "stat",
+      "title": "Dead notifications",
+      "description": "Messages that will NEVER go out unless someone requeues them. Alert 5 (P2) from one. They are inspected and requeued with /actuator/outbox and /actuator/messaging-dlq.",
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "max(reservations_outbox_dead{env=~\"$env\"})", "legendFormat": "producer" },
+        { "refId": "B", "expr": "max(reservations_messaging_dlq_depth{env=~\"$env\"})", "legendFormat": "consumer" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "mappings": [
+            { "type": "value", "options": { "-1": { "text": "no data", "color": "purple", "index": 0 } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "red", "value": 1 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "none", "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    { "type": "row", "title": "Business operations", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 }, "collapsed": false },
+
+    {
+      "type": "timeseries",
+      "title": "Throughput by operation",
+      "description": "reservations.operations is the metric in business language: it answers \"how many creations\" and not \"how many POSTs to /v1/reservations\".",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation) (rate(reservations_operations_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "{{operation}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 10, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["mean", "max"] } }
+    },
+
+    {
+      "type": "timeseries",
+      "title": "Outcome by operation",
+      "description": "The panel that separates what http.server.requests mixes up: a 409 for a stale If-Match (conflict), which is the system working, and a 409 for a reused idempotency key (duplicate), which is a broken contract with the integrator. The same goes for the two 503s.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(reservations_operations_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "{{outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 30, "stacking": { "mode": "normal" }, "showPoints": "never" } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "ok" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "error" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] },
+          { "matcher": { "id": "byName", "options": "degraded" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] },
+          { "matcher": { "id": "byName", "options": "unavailable" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["mean", "max"] } }
+    },
+
+    { "type": "row", "title": "Latency", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 }, "collapsed": false },
+
+    {
+      "type": "timeseries",
+      "title": "POST and PUT percentiles",
+      "description": "The two dotted lines are the targets of the resilience design: 4 s for the POST and 4.5 s for the PUT. There is no alert for the PUT on purpose: the worst measured case is 7.1 s, and an alert against a ceiling the system does not meet fires all the time.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, method) (rate(http_server_requests_seconds_bucket{env=~\"$env\", uri=~\"/v1/reservations.*\", method=~\"POST|PUT\"}[5m])))",
+          "legendFormat": "p95 {{method}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.50, sum by (le, method) (rate(http_server_requests_seconds_bucket{env=~\"$env\", uri=~\"/v1/reservations.*\", method=~\"POST|PUT\"}[5m])))",
+          "legendFormat": "p50 {{method}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "fillOpacity": 0, "showPoints": "never" },
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "red", "value": 4 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["mean", "max"] } }
+    },
+
+    {
+      "type": "timeseries",
+      "title": "Requests within the target",
+      "description": "Percentage of creations that finished within 4 s. It is a direct reading of the bucket, not an interpolation: that is why the histogram SLOs include 4 s and 4.5 s, which are the targets and not round numbers.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_server_requests_seconds_bucket{env=~\"$env\", uri=\"/v1/reservations\", method=\"POST\", le=\"4.0\"}[10m])) / clamp_min(sum(rate(http_server_requests_seconds_count{env=~\"$env\", uri=\"/v1/reservations\", method=\"POST\"}[10m])), 0.001)",
+          "legendFormat": "within SLO"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "max": 1,
+          "custom": { "fillOpacity": 20, "showPoints": "never" },
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "red", "value": null },
+            { "color": "green", "value": 0.95 }
+          ] }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } }
+    },
+
+    { "type": "row", "title": "City catalog", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 }, "collapsed": false },
+
+    {
+      "type": "timeseries",
+      "title": "Latency per call",
+      "description": "Per CALL, not per itinerary. The fanout with 8 cities in parallel hides whether one took 6 s or all eight took 700 ms: they are two different problems and this panel separates them. If the p95 here goes up, it is the provider; if the fanout one goes up and this one does not, it is our budget.",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 25 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(reservations_catalog_call_seconds_bucket{env=~\"$env\"}[5m])))",
+          "legendFormat": "p95 per city"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(reservations_catalog_fanout_seconds_bucket{env=~\"$env\"}[5m])))",
+          "legendFormat": "itinerary p95"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "fillOpacity": 0, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } }
+    },
+
+    {
+      "type": "timeseries",
+      "title": "What is happening to the catalog",
+      "description": "kind=integration is the only one that has NO fallback and the only one that needs a person now: it is alert 1 (P1). Resilience absorbs the rest.",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 25 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (kind) (rate(reservations_catalog_errors_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "{{kind}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 30, "stacking": { "mode": "normal" }, "showPoints": "never" } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "integration" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["sum"] } }
+    },
+
+    {
+      "type": "timeseries",
+      "title": "Degradation by dependency",
+      "description": "reservations.degraded.responses counts EVENTS: a POST with three cities served from stale data increments it three times. The panel above counts RESPONSES. Both are needed and they say different things.",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 25 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (dependency, reason) (rate(reservations_degraded_responses_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "{{dependency}} · {{reason}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (dependency, reason) (rate(reservations_degraded_exhausted_total{env=~\"$env\"}[5m])) * 60",
+          "legendFormat": "NO fallback · {{dependency}} · {{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 20, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["sum"] } }
+    }
+  ]
+}

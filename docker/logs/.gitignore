@@ -1,0 +1,10 @@
+# This is where the log file that Alloy reads and pushes to Loki lands:
+#
+#   LOG_FORMAT=json ./mvnw spring-boot:run > docker/logs/app.log
+#
+# The directory is versioned (this .gitignore) and its content is not. It is
+# in the repository on purpose: a bind mount of a path that does not exist
+# fails the container startup on Docker Desktop, and "fix it by creating a
+# directory" is the kind of step that makes nobody start the stack a second
+# time.
+*.log
